@@ -1,1 +1,163 @@
 # A320-mcp
+
+A small, deliberately narrow [FastMCP](https://gofastmcp.com/) server that lets
+an LLM act as **pilot monitoring (PM)** for an Airbus A320-family aircraft in
+FlightGear. The human remains pilot flying: this server has no tools for the
+stick, throttles, rudder, brakes, gear, or flaps.
+
+It talks to FlightGear's built-in HTTP interface ("Phi"):
+
+- `GET /json/<property-path>?d=<depth>` — typed property reads
+- `POST /json/<property-path>` with `{"value": ...}` — property writes
+- `POST /run.cgi?value=nasal` — calls the aircraft's own Nasal entry points,
+  such as `fcu.FCUController.SPDPull()`
+
+That means the PM uses the **same FCU code path** as the 3D cockpit and the
+fpctl hardware, rather than writing `/it-autoflight/...` properties behind the
+simulation's back.
+
+## Scope
+
+Implemented for the first ground test:
+
+| Tool | Purpose |
+| --- | --- |
+| `get_state` | Flight, FCU, AP/FMA, radio, transponder, and warning snapshot |
+| `set_speed` | Selected speed (kt or Mach), or managed speed |
+| `set_heading` | Selected heading, or managed heading / NAV |
+| `set_altitude` | Selected altitude window |
+| `tune_radio` | COM1–3 or NAV1–2 active frequency |
+| `set_transponder` | Squawk code and/or mode |
+
+Deliberately not implemented yet: vertical speed/FPA, AP/FD/A-THR pushbuttons,
+LOC/APPR arming, MCDU entry, checklists, and any flight-control surface.
+
+## Install
+
+```sh
+cd ~/swapdisk/A320-mcp
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+## Run FlightGear with the HTTP interface
+
+Add `--httpd` to your normal command line:
+
+```sh
+fgfs --httpd=127.0.0.1:8080 \
+     --aircraft=A320neo-PW \
+     ...your usual options...
+```
+
+Bind to `127.0.0.1`, not `0.0.0.0`. `/run.cgi` can execute arbitrary Nasal and
+has no authentication. If you also run fpctl, keep its existing
+`--telnet=5401 --allow-nasal-from-sockets` options and `bin/nasalx.sh`; this
+server does not need them.
+
+Verify the interface before involving MCP:
+
+```sh
+curl -s 'http://127.0.0.1:8080/json/sim/aircraft?d=1'
+curl -s 'http://127.0.0.1:8080/json/it-autoflight/input?d=1'
+```
+
+## Run the MCP server
+
+For a local MCP client, stdio is enough:
+
+```sh
+.venv/bin/python fg_pm.py
+```
+
+Or serve Streamable HTTP:
+
+```sh
+.venv/bin/python fg_pm.py --http --host 127.0.0.1 --port 8765
+```
+
+Configuration:
+
+| Variable / flag | Default | Meaning |
+| --- | --- | --- |
+| `FG_HTTP` / `--fg-url` | `http://127.0.0.1:8080` | FlightGear HTTP base URL |
+| `MCP_HOST` / `--host` | `127.0.0.1` | MCP HTTP bind address (with `--http`) |
+| `MCP_PORT` / `--port` | `8765` | MCP HTTP port (with `--http`) |
+
+### OpenCode
+
+Add a local server under `mcp.servers`. Use absolute paths so it works from any
+project directory:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "a320-pm": {
+        "type": "local",
+        "command": [
+          "/home/bmader/swapdisk/A320-mcp/.venv/bin/python",
+          "/home/bmader/swapdisk/A320-mcp/fg_pm.py"
+        ],
+        "environment": {
+          "FG_HTTP": "http://127.0.0.1:8080"
+        }
+      }
+    }
+  }
+}
+```
+
+Check it with `opencode mcp list`, or `/mcps` inside OpenCode. Under Code Mode
+the tools appear as `tools.a320_pm.get_state(...)`, etc.
+
+Other MCP clients: point them at `.venv/bin/python /full/path/fg_pm.py` over
+stdio, or at `http://127.0.0.1:8765/mcp` when running with `--http`.
+
+## Ground test
+
+1. Start FlightGear in the A320, on the ground, with the aircraft powered
+   (EXT PWR or APU) and avionics on. The FCU needs AC power; on battery only,
+   the tools will report `FMGC/FCU-working is false`.
+2. Ask the PM to run `get_state`.
+3. Try, in order:
+
+```text
+set_altitude(feet=24000)
+set_speed(knots=250, mode="selected")
+set_heading(degrees=280, mode="selected")   # needs AP or FD engaged
+tune_radio(kind="com", radio=1, mhz=121.8)
+set_transponder(code="4271", mode="ALTITUDE")
+get_state()
+```
+
+Notes:
+
+- `set_heading` needs the AP or FD engaged; otherwise it raises.
+- Managed speed needs a cruise speed and cost index in the FMGC. On a cold
+  aircraft, use `mode="selected"`.
+- Managed heading needs an active flight plan with a valid TO waypoint, plus
+  AP/FD. Otherwise use selected heading.
+- On the ground the A320 model automatically reports transponder mode `GROUND`
+  for `ON` or `ALTITUDE`; the tool accepts that.
+- The A320's FCU displays use `show-spd`/`show-hdg` for the timed managed-mode
+  preview. These tools use the FCU controller entry points, so that behavior is
+  preserved.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `cannot reach FlightGear at ...` | `--httpd` not enabled, wrong host/port, or FG not running |
+| `FlightGear property not found` | Wrong aircraft loaded, or A320 systems not initialized yet |
+| `The FCU is not working` | Aircraft unpowered, avionics off, or FCU not yet initialized |
+| `managed speed unavailable` | No CRZ speed / cost index in the FMGC; use selected |
+| `managed heading unavailable` | No active waypoint, or AP/FD off; use selected |
+| `transponder code did not take` | ATC panel not initialized, or wrong aircraft |
+
+## Security
+
+FlightGear's HTTP interface has **no authentication**, and `/run.cgi` can run
+arbitrary Nasal. Keep it bound to `127.0.0.1`, keep the MCP server local, and do
+not expose either port to a show or venue network.
