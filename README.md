@@ -13,8 +13,8 @@ It talks to FlightGear's built-in HTTP interface ("Phi"):
   such as `fcu.FCUController.SPDPull()`
 
 That means the PM uses the **same FCU code path** as the 3D cockpit and the
-fpctl hardware, rather than writing `/it-autoflight/...` properties behind the
-simulation's back.
+[fpctl](https://github.com/swapdisk/fpctl) hardware, rather than writing
+`/it-autoflight/...` properties behind the simulation's back.
 
 ## Scope
 
