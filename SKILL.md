@@ -1,0 +1,680 @@
+---
+name: a320-mcp
+description: Context and procedures for the A320-mcp FlightGear pilot-monitoring MCP server, the A320-family simulation, and Bob's fpctl hardware. Use when acting as pilot monitoring, extending fg_pm.py, testing MCP tools, integrating FlightGear with OpenCode, or working with the A320-family FCU/FMGC data model.
+---
+
+# A320-mcp: agent context and memory
+
+This file is the shared memory for agents working on **A320-mcp**. It records the
+project's purpose, the verified FlightGear interfaces, the A320-family FCU/FMGC
+behavior, the current implementation, and the operating rules Bob expects.
+
+Keep this file current when behavior, paths, or assumptions change. Prefer
+verified facts and exact property names over recollection.
+
+---
+
+## 1. What this project is
+
+**A320-mcp** is a small Python **FastMCP** server that lets an LLM act as **pilot
+monitoring (PM)** for an Airbus A320-family aircraft in FlightGear.
+
+- The human is **pilot flying (PF)** and owns the stick, throttles, rudder,
+  brakes, gear, and flaps.
+- The LLM/PM handles non-latency-critical duties: reading state, setting FCU
+  targets, tuning radios, setting the transponder, and reporting back.
+- The PM is **request-driven**, not autonomous. Autonomy and policy live outside
+  the MCP layer for now.
+- The server talks to FlightGear over its built-in HTTP interface, using the
+  same `fcu.FCUController.*` entry points as the 3D cockpit and Bob's fpctl
+  hardware. This preserves the simulation's managed/selected behavior.
+
+The design principle is **"the MCP server is the PM's hands, not the PM's
+judgment."** Expose a small number of semantic, validated, idempotent tools.
+Do not expose raw `setprop` or arbitrary Nasal to the LLM.
+
+---
+
+## 2. Working with Bob
+
+- Bob prefers a **measured, building-block approach**. Make one coherent change
+  at a time, explain it, and let him review before moving on.
+- Do not launch FlightGear, touch the fpctl hardware, or change global
+  configuration without asking first.
+- Bob knows the A320-family internals well. Ask before assuming; use the
+  reference repos instead of guessing.
+- Keep summaries concrete: exact files, commands, property paths, and observed
+  results.
+- The reference repos (`A320-family`, `fpctl`) are **read-only** unless Bob
+  explicitly asks for changes there.
+
+---
+
+## 3. Repositories and paths
+
+| Path | Role | Current state (2026-12-08) |
+| --- | --- | --- |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | HEAD `4c515e5`; `fg_pm.py`, `requirements.txt`, `.gitignore`, `README.md`, `.venv/` |
+| `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
+| `~/claude/fpctl` | Finished ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `4dee667` (2026-03-10); uncommitted `src/fpctl.ino` view-panning smoothing work |
+
+Upstream A320-family: `https://github.com/legoboyvdlp/A320-family`.
+Bob's fork: `https://github.com/swapdisk/A320-family`.
+fpctl: `https://github.com/swapdisk/fpctl`.
+
+Do not confuse `/home/bmader/claude/fpctl` (hardware) with
+`/home/bmader/swapdisk/A320-mcp` (this MCP server).
+
+### Environment snapshot
+
+- Linux, FlightGear installed at `/usr/bin/fgfs`.
+- Python `3.14.10`; no `uv` available; use `venv` + `pip`.
+- FastMCP `4.2.7`; httpx `0.29.0` in `.venv`.
+- OpenCode `v2.4.4`.
+- Display `:0` is present; `xvfb-run` is not installed.
+- MCP server `a320-pm` is configured globally in
+  `~/.config/opencode/opencode.json` and reports `connected`.
+
+---
+
+## 4. Architecture and data flow
+
+```
+LLM / MCP client
+      |
+      |  MCP tools (get_state, set_speed, ...)
+      v
+fg_pm.py  (FastMCP, Python)
+      |
+      |  HTTP /json, POST /json, POST /run.cgi?value=nasal
+      v
+FlightGear HTTP server (--httpd=127.0.0.1:8080)
+      |
+      |  property tree + Nasal
+      v
+A320-family aircraft Nasal
+  fcu.FCUController.*  <-- also used by 3D cockpit and fpctl
+  fmgc.*, rmp.*, atc.*, mcdu.*
+```
+
+The server currently uses **HTTP only**. Telnet is documented below because
+fpctl already uses it and because its `nasal` command returns errors/output that
+HTTP `/run.cgi` does not.
+
+---
+
+## 5. FlightGear interfaces
+
+### 5.1 HTTP (`--httpd`)
+
+`--httpd=[address:]port` enables the FlightGear HTTP server (historically the
+"Phi" interface). The installed `httpd-settings.xml` registers these handlers:
+
+| URI | Method | Purpose |
+| --- | --- | --- |
+| `/json/<path>?d=N` | GET | Read a property node/subtree as JSON. `d` is depth; values below 1 are treated as 1. |
+| `/json/<path>` | POST | Set a node. Body `{"value": ...}` sets a scalar; `{"children":[...]}` sets a subtree. |
+| `/run.cgi?value=<command>` | POST | Execute an FG command with a property-tree argument. |
+| `/props/` | GET | HTML property browser. |
+| `/screenshot?canvasindex=N&type=jpg` | GET | Screenshot of a canvas. The A320 Web MCDU uses `canvasindex=18`. |
+| `/pkg/`, `/flighthistory/`, `/navdb` | GET | Other FlightGear handlers. |
+
+WebSocket endpoints (available for future event-driven work):
+
+- `/PropertyListener` — subscribe to property changes with
+  `{"command":"addListener","nodes":["/path", ...]}`; the server pushes JSON.
+- `/PropertyTreeMirror/<path>` — mirror a property subtree.
+
+#### Running Nasal over HTTP
+
+`POST /run.cgi?value=nasal` with:
+
+```json
+{"children":[{"name":"script","index":0,"value":"fcu.FCUController.SPDPull();"}]}
+```
+
+This is exactly how the A320 Web MCDU drives the MCDU
+(`mcdu.button("...", 0);`). The response is `ok.` when the `nasal` command
+exists, **not** when the script succeeds. Always verify by reading properties
+back.
+
+#### HTTP examples
+
+```sh
+curl -s 'http://127.0.0.1:8080/json/it-autoflight/input?d=1' | jq
+curl -s 'http://127.0.0.1:8080/json/sim/aircraft?d=1'
+
+curl -s -X POST 'http://127.0.0.1:8080/json/it-autoflight/input/alt' \
+  -H 'Content-Type: application/json' -d '{"value":24000}'
+
+curl -s -X POST 'http://127.0.0.1:8080/run.cgi?value=nasal' \
+  -H 'Content-Type: application/json' \
+  -d '{"children":[{"name":"script","value":"fcu.FCUController.SPDPull();"}]}'
+```
+
+### 5.2 Telnet (`--telnet`)
+
+FlightGear's telnet server is line-oriented, terminated by `\r\n`. Verified
+commands:
+
+| Command | Behavior |
+| --- | --- |
+| `get <path>` / `show <path>` | Read a value. In prompt mode it returns `name = 'value' (type)`. |
+| `set <path> <value...>` | Set a string value, with confirmation in prompt mode. |
+| `seti <path> <int>` | Set an int. |
+| `setd <path> <double>` / `setf` | Set a double/float. |
+| `ls [path]`, `ls2 [path]` | List children; `ls2` gives count/name/index/type/value. |
+| `dump [path]` | Dump XML for a node. |
+| `cd`, `pwd` | Change/print current path. |
+| `run <command> key=value ...` | Execute an FG command with arguments. |
+| `subscribe <path>` | Push `path=value` when the property changes. |
+| `unsubscribe <path>` | Remove a listener. |
+| `data` / `prompt` | Switch between raw-value and formatted modes. |
+| `nasal` | Begin collecting Nasal until the EOF marker (default `##EOF##`). |
+| `nasal eof <marker>` | Use a custom Nasal EOF marker. |
+| `quit` / `exit` | Close the connection. |
+
+Nasal over telnet requires `--allow-nasal-from-sockets`; otherwise the
+`sim/secure-flag` check blocks it. This is what `bin/nasalx.sh` uses.
+
+Example:
+
+```sh
+printf 'nasal\r\nfcu.FCUController.SPDPull();\r\n##EOF##\r\n' | nc 127.0.0.1 5401
+```
+
+Telnet Nasal returns stdout and errors to the client, unlike HTTP
+`/run.cgi?value=nasal`. That makes telnet useful for debugging Nasal.
+
+### 5.3 Security
+
+- FlightGear's HTTP interface has **no authentication**.
+- `/run.cgi?value=nasal` can execute arbitrary Nasal (remote code execution).
+- Bind `--httpd` to `127.0.0.1`; never expose it to a show or venue network.
+- `--telnet` also has no authentication. Firewall it.
+- Keep the MCP server on stdio, or on localhost with `--http`.
+- Do not add a raw `setprop`/`nasal` tool to the LM-facing tool set.
+
+---
+
+## 6. A320-family model
+
+Reference files in `~/swapdisk/A320-family`:
+
+| File | Role |
+| --- | --- |
+| `Nasal/FMGC/FCU.nas` | `FCUController`; what knobs and buttons do. Shared by 3D cockpit, keyboard, fpctl, and MCP. |
+| `Nasal/FMGC/FMGC-b.nas` | Node declarations (`Input`, `Internal`, `Output`, `Text`, `Custom`) and the ITAF update loop, including timed display logic. |
+| `Nasal/FMGC/FMGC.nas` | Guidance and managed targets, including `ManagedSPD`. |
+| `Nasal/FMGC/FMGC-c.nas` | Additional FMGC/PFD mode helpers. |
+| `Systems/a320-indicators.xml` | Property rules deriving `/controls/indicators/fcu-*` and display values. |
+| `Models/FlightDeck/a320.flightdeck.xml` | 3D cockpit model; FCU text objects, dashes, dots. |
+| `Nasal/Panels/rmp.nas` | Radio Management Panel behavior. |
+| `Nasal/Panels/atc.nas` | Transponder panel behavior. |
+| `Nasal/MCDU/MCDU.nas` | MCDU logic; `mcdu.button(...)` is used by the Web MCDU. |
+| `A32X-Checklists.xml` | Checklist/procedure data for future PM checklist tools. |
+
+### 6.1 Globals
+
+After aircraft initialization the Nasal globals include:
+
+- `fcu.FCUController`
+- `fmgc`
+- `rmp`
+- `atc`
+- `mcdu`
+- `systems`
+- `pts` (property-tree aliases)
+
+These do not exist until the A320-family aircraft is loaded. Tools should fail
+with "aircraft not initialized" rather than assume them.
+
+### 6.2 FCU property namespaces
+
+| Prefix | Meaning |
+| --- | --- |
+| `/it-autoflight/input/*` | Targets used by guidance and autothrottle. |
+| `/it-autoflight/internal/*` | Managed/internal FMGC values. |
+| `/it-autoflight/output/*` | Engaged/armed modes and outputs. |
+| `/it-autoflight/custom/*` | Display/UI state, including managed-mode preview timers. |
+| `/it-autoflight/text/*` | FMA display text (`lat`, `spd`, `vert`). |
+| `/controls/indicators/fcu-*` | Derived annunciations (lights, dashes, dots) consumed by the 3D model and fpctl. |
+| `/FMGC/FCU-working` | Whether the FCU is powered/initialized. |
+
+Key FCU properties:
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `input/kts` | INT | Selected/managed target in knots. `ManagedSPD` rewrites this every 0.25 s in managed mode. |
+| `input/mach` | DOUBLE | Selected/managed target in Mach. Same managed rewrite. |
+| `input/kts-mach` | BOOL | `0` = knots, `1` = Mach. Toggled by `IASMach()`. |
+| `input/spd-managed` | BOOL | Managed speed engaged. |
+| `input/kts-preview` | INT | Preview target while in managed speed. |
+| `input/mach-preview` | DOUBLE | Preview target while in managed speed. |
+| `input/kts-display` | INT | Derived: preview in managed mode, actual in selected mode. |
+| `input/mach-display` | DOUBLE | Derived: preview in managed mode, actual in selected mode. |
+| `input/kts-show` | INT | PFD idle-descent/ECON display; unrelated to the FCU window. |
+| `input/mach-show` | DOUBLE | PFD idle-descent/ECON display; unrelated to the FCU window. |
+| `input/hdg` | INT | Selected heading. |
+| `input/lat` | INT | Lateral mode: `0` HDG, `1` NAV, `2` LOC, `3` transient HDG-HLD sync. |
+| `input/alt` | INT | Selected altitude in feet. |
+| `input/vert` | INT | Vertical mode: `1` VS, `5` FPA, plus other FMGC modes. |
+| `input/vs` | INT | Selected vertical speed in fpm. |
+| `input/fpa` | DOUBLE | Selected flight path angle in degrees. |
+| `custom/show-spd` | BOOL | `1` = show a value; `0` = dashes. |
+| `custom/show-hdg` | BOOL | `1` = show heading; `0` = dashes. |
+| `custom/trk-fpa` | BOOL | TRK/FPA display mode. |
+| `output/ap1`, `output/ap2` | BOOL | Autopilot engagement. |
+| `output/athr` | BOOL | Autothrust engagement. |
+| `output/fd1`, `output/fd2` | BOOL | Flight director. |
+| `output/lat`, `output/vert` | INT | Engaged lateral/vertical modes. |
+| `output/loc-arm`, `output/gs-arm`, `output/lnav-arm` | BOOL | Armed modes. |
+| `text/lat`, `text/spd`, `text/vert` | STRING | FMA texts. |
+
+### 6.3 `FCUController` entry points
+
+Verified functions in `FCU.nas`:
+
+`init`, `loop`, `resetFailures`, `AP1`, `AP2`, `ATHR`, `FD1`, `FD2`, `APDisc`,
+`ATDisc`, `IASMach`, `SPDPush`, `SPDPull`, `SPDAdjust`, `HDGPush`, `HDGPull`,
+`HDGAdjust`, `LOCButton`, `TRKFPA`, `ALTPush`, `ALTPull`, `ALTAdjust`, `VSPush`,
+`VSPull`, `VSAdjust`, `APPRButton`, `MetricAlt`.
+
+Use these rather than writing `/it-autoflight/input/*` directly. They implement
+mode transitions, clamps, display bookkeeping, and (for SPD/HDG) the timed
+managed-mode preview.
+
+### 6.4 Managed versus selected speed and heading
+
+Airbus FCOM DSC-22_10-40-20 rule:
+
+> In managed guidance the corresponding window is dashed. Turning a knob without
+> pulling it displays a value that is the sum of the current target and the turn
+> action. The display remains 45 s on HDG/TRK and V/S, and 10 s on SPD/MACH,
+> before the dashes reappear. This rule does not apply to ALT.
+
+Bob implemented this for the SPD/MACH window in A320-family PR #397
+("Fix managed mode FCU preview display for SPD knob"), merged upstream in
+`c35e44bf` on 2026-09-08. That PR is the reason the following properties exist:
+
+- `custom/show-spd`
+- `input/kts-preview`, `input/mach-preview`
+- `input/kts-display`, `input/mach-display`
+
+Behavior in the current A320-family `dev`:
+
+- Managed mode normally: dashes + managed dot, `show-spd = 0`.
+- Turning the SPD knob in managed mode: `spdInput()` sets `show-spd = 1` and
+  stamps `Custom.spdTime`. `SPDAdjust` moves the preview. The managed dot stays
+  lit. After 10 s the FMGC-b loop sets `show-spd = 0` again.
+- Pulling within the window commits the preview to `input/kts`/`input/mach`.
+  Pulling after the timeout uses current IAS/Mach.
+- Pushing SPD sets managed, starts `ManagedSPD`, and resets `show-spd = 0` for
+  immediate dashes.
+- `ManagedSPD` writes the actual `input/kts`/`input/mach` every 0.25 s. It
+  updates the previews only while `show-spd` is false, so it cannot clobber an
+  active preview.
+- `a320-indicators.xml` derives `fcu-spd-dash` from `show-spd ne 1` and
+  defines `kts-display`/`mach-display` switches (preview when
+  `spd-managed eq 1`, actual otherwise).
+- `a320.flightdeck.xml` reads `kts-display`/`mach-display` for the FCU text and
+  gates the text visibility on `show-spd`.
+
+Analogous but older behavior exists for HDG (`show-hdg`, `hdgTime`, 45 s) and
+VS/FPA.
+
+Important: the managed-descent work merged later (PR #434) touches the same
+subsystem. A merge briefly dropped the `ktsPreview`/`machPreview` initializers;
+commit `11051554` restored them. This area is merge-sensitive. If previews stop
+working after an upstream merge, check those initializers and the
+`show-spd` logic first.
+
+### 6.5 Altitude
+
+- `input/alt` is always a selected target. The ALT window does not use the
+  managed/selected dash behavior.
+- The sim clamps altitude to 100–49,000 ft. The MCP tool rounds to 100 ft.
+- In this sim, `ALTPush` sets `input/vert = 8` and `ALTPull` sets `input/vert = 4`;
+  those are vertical-mode transitions, not 100/1000 ft increment changes. Do not
+  model a simple "altitude knob push/pull" as an increment toggle in the MCP.
+
+### 6.6 Radios
+
+Standard FlightGear properties:
+
+| Radio | Property |
+| --- | --- |
+| COM1/2/3 | `/instrumentation/comm[0..2]/frequencies/selected-mhz` |
+| NAV1/LS1 (ILS) | `/instrumentation/nav[0]/frequencies/selected-mhz` |
+| NAV2 | `/instrumentation/nav[1]/frequencies/selected-mhz` |
+| A320 VOR1 | `/instrumentation/nav[2]/frequencies/selected-mhz` |
+| A320 VOR2 | `/instrumentation/nav[3]/frequencies/selected-mhz` |
+| ADF1/2 | `/instrumentation/adf[0..1]/frequencies/selected-khz` |
+
+The A320 RMP (`Nasal/Panels/rmp.nas`) reads these same nodes into its displays.
+Useful RMP helpers if a realistic standby/transfer flow is needed later:
+
+- `rmp.update_stby_freq(rmp_no, freq)`
+- `rmp.update_chan_sel(rmp_no)`
+- `rmp.transfer(rmp_no)`
+- `rmp.update_active_vhf(vhf)`
+- `rmp.update_displays_nav(nav)`
+
+The RMP code has a TODO for HF, VOR, LS, and ADF support; some radio behavior is
+cosmetic. For actual navigation, set the standard `/instrumentation/nav[...]`
+properties. COM3 is VHF3 and defaults to data mode
+(`/systems/radio/vhf3-data-mode = 1`).
+
+### 6.7 Transponder
+
+`Nasal/Panels/atc.nas`:
+
+- `atc.transponderPanel.fastSetCode("4271")` — set the code and panel display.
+- `atc.transponderPanel.modeSwitch(index)` — index into
+  `["OFF","STANDBY","TEST","GROUND","ON","ALTITUDE"]`.
+- `/systems/atc/transponder-code` — panel code string.
+- `/instrumentation/transponder/id-code` — standard FG squawk; a listener syncs
+  it to the panel.
+- `/sim/gui/dialogs/radios/transponder-mode` — GUI mode string.
+- `/instrumentation/transponder/inputs/knob-mode` — numeric mode.
+- `/systems/electrical/outputs/transponder` — power.
+
+On the ground the A320 model forces `GROUND` while weight-on-wheels for `ON` or
+`ALTITUDE`. The tool accepts `GROUND` as a valid readback for those requests.
+
+### 6.8 MCDU (future)
+
+The A320 Web MCDU demonstrates the pattern:
+
+- Screenshot: `GET /screenshot?canvasindex=18&type=jpg`
+- Button press: `POST /run.cgi?value=nasal` with
+  `{"children":[{"name":"script","value":"mcdu.button(\"A\", 0);"}]}`
+
+Do not add MCDU tools until the FCU/radio toolset is stable.
+
+---
+
+## 7. The MCP server: `fg_pm.py`
+
+### 7.1 Current tools
+
+| Tool | Signature | Behavior |
+| --- | --- | --- |
+| `get_state` | `()` | Snapshot of sim, flight, FCU, AP/FMA, radios, warnings. |
+| `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
+| `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls, verifies HDG mode, writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
+| `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
+| `tune_radio` | `(kind="com"|"nav", radio, mhz)` | COM1–3 or NAV1–2 active frequency; validates ranges; verifies. |
+| `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
+
+Tool docstrings are the LLM's user interface. Keep them explicit about units,
+preconditions, side effects, and failure modes.
+
+### 7.2 Design rules
+
+1. **No flight controls.** No tools for ailerons, elevator, rudder, throttles,
+   brakes, gear, or flaps. The human PF owns them.
+2. **Use the aircraft's entry points.** Prefer `fcu.FCUController.*`, `rmp.*`,
+   `atc.*` over raw property writes. Raw writes bypass mode bookkeeping.
+3. **Verify every write.** `/run.cgi` returning `ok.` does not mean the Nasal
+   succeeded. Read back the property and raise `ToolError` on mismatch.
+4. **Clamp and validate.** Speeds 100–399 kt, Mach 0.10–0.99, altitude
+   100–49,000 ft, heading 0–359, COM 118.000–136.975, NAV 108.00–117.95,
+   transponder `[0-7]{4}`.
+5. **Fail with actionable messages.** Mention power, AP/FD, flight plan, or the
+   missing FMGC setup rather than returning a generic error.
+6. **Stay local.** Bind `--httpd` and the MCP server to localhost. Treat Nasal
+   execution as remote code execution.
+7. **Request-driven.** Do not add autonomous polling/action loops inside the MCP
+   server unless Bob asks. Event subscriptions are a future extension.
+
+### 7.3 Code map
+
+- `FgLink`: HTTP transport, lock, JSON reads/writes, Nasal execution, error
+  translation.
+- Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`.
+- Adapter helpers: `_require_fcu`, `_fcu_snapshot`, `_radio_snapshot`,
+  `_check_range`, `_as_float`.
+- Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
+  `set_transponder`.
+- `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
+- Lifespan closes the HTTP client.
+
+FastMCP notes for maintainers:
+
+- FastMCP 4.x uses `await mcp.list_tools()` in tests, not `get_tools()`.
+- `mcp.run(transport="streamable-http", ...)` works in 2.x and 4.x.
+- `fastmcp.exceptions.ToolError` is the error type.
+- In OpenCode, tool names use the normalized server name (`a320-pm` becomes
+  `a320_pm`). In this session's Code Mode catalog the actual path is
+  `tools["a320-pm"].get_state()`.
+
+### 7.4 Error semantics
+
+`ToolError` is surfaced to the LLM. Current messages cover:
+
+- FlightGear unreachable, with the `--httpd` hint.
+- Property not found (wrong aircraft or not initialized).
+- FCU not working (power/avionics).
+- Managed speed unavailable (no CRZ/cost index).
+- Managed heading unavailable (no waypoint or AP/FD off).
+- Could not select HDG (AP/FD off).
+- Speed/heading/altitude/radio/mode readback mismatch.
+- Invalid range or transponder code.
+
+---
+
+## 8. Setup and operation
+
+### 8.1 Install
+
+```sh
+cd ~/swapdisk/A320-mcp
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+### 8.2 Start FlightGear with HTTP and fpctl
+
+The interfaces coexist; they use different ports:
+
+```sh
+fgfs \
+  --httpd=127.0.0.1:8080 \
+  --telnet=5401 \
+  --allow-nasal-from-sockets \
+  --generic=serial,out,3,/dev/ttyUSB0,115200,fpctl \
+  --aircraft=A320neo-PW \
+  ...usual options...
+```
+
+Then run `bin/nasalx.sh` from the fpctl repo in the background as usual.
+
+- `8080` — HTTP for MCP.
+- `5401` — telnet for `nasalx.sh` / fpctl.
+- `/dev/ttyUSB0` — fpctl serial protocol; adjust if needed.
+- `--allow-nasal-from-sockets` is for fpctl's telnet Nasal; the MCP server uses
+  HTTP `/run.cgi` and does not require it.
+
+For a pure MCP test, only `--httpd=127.0.0.1:8080` is needed.
+
+### 8.3 Run the MCP server
+
+```sh
+.venv/bin/python fg_pm.py                 # stdio
+.venv/bin/python fg_pm.py --http --port 8765
+```
+
+Environment variables:
+
+| Variable | Default |
+| --- | --- |
+| `FG_HTTP` | `http://127.0.0.1:8080` |
+| `MCP_HOST` | `127.0.0.1` |
+| `MCP_PORT` | `8765` |
+
+### 8.4 OpenCode configuration
+
+Global config lives at `~/.config/opencode/opencode.json`. The `a320-pm` entry:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "a320-pm": {
+        "type": "local",
+        "command": [
+          "/home/bmader/swapdisk/A320-mcp/.venv/bin/python",
+          "/home/bmader/swapdisk/A320-mcp/fg_pm.py"
+        ],
+        "environment": {
+          "FG_HTTP": "http://127.0.0.1:8080"
+        }
+      }
+    }
+  }
+}
+```
+
+Verify with `opencode mcp list` (expect `✓ a320-pm connected`) or `/mcps`.
+
+Code changes are **not** picked up by a running MCP process. Reconnect/reload
+the server after editing `fg_pm.py` (OpenCode reloads config changes; re-adding
+the server or restarting the service forces a fresh process).
+
+### 8.5 Ground test
+
+Preconditions:
+
+- A320-family aircraft loaded.
+- Aircraft on the ground.
+- Electrical power on (EXT PWR or APU) and avionics on; otherwise
+  `/FMGC/FCU-working` is false.
+- For `set_heading` selected, the AP or FD must be engaged.
+- For managed speed, the FMGC needs a cruise speed and cost index.
+- For managed heading, an active flight plan with a valid TO waypoint and AP/FD.
+
+Sequence:
+
+```text
+get_state()
+set_altitude(feet=24000)
+set_speed(knots=250, mode="selected")
+set_heading(degrees=280, mode="selected")
+tune_radio(kind="com", radio=1, mhz=121.8)
+set_transponder(code="4271", mode="ALTITUDE")
+get_state()
+```
+
+Expected notes:
+
+- `set_altitude` rounds to 100 ft.
+- Transponder mode may read back `GROUND` on the ground.
+- `set_speed`/`set_heading` return the full FCU snapshot after the change.
+- A failure should explain which precondition is missing.
+
+---
+
+## 9. Testing
+
+### 9.1 Mock test (development)
+
+A mock FlightGear HTTP server was used to validate the full tool flow without
+starting the simulator. It served `/json` and `/run.cgi`, modeled the relevant
+FCU properties, and simulated `SPDPush`, `SPDPull`, `IASMach`, `HDGPush`,
+`HDGPull`, `fastSetCode`, and `modeSwitch`.
+
+It verified:
+
+- `get_state` shape and managed/selected reporting.
+- Selected speed, Mach switching, managed speed.
+- Selected heading and mode transition.
+- Altitude rounding.
+- COM tuning.
+- Transponder code/mode.
+- Validation errors for managed-with-target, out-of-range speed/COM, and bad
+  squawk.
+
+The mock script lived at `/tmp/opencode/test_fg_pm_mock.py` during development
+and is not in the repo. If tests become permanent, move it to `tests/` and add a
+runner.
+
+### 9.2 Live test
+
+1. Start FG with `--httpd=127.0.0.1:8080`.
+2. Confirm `curl -s http://127.0.0.1:8080/json/sim/aircraft?d=1`.
+3. Confirm `opencode mcp list` shows the server connected.
+4. Run the ground sequence above.
+5. Check that the 3D FCU and fpctl displays agree with the readback.
+
+Do not launch FlightGear or touch the hardware without Bob's go-ahead.
+
+---
+
+## 10. Known pitfalls
+
+- **FCU unpowered.** `FMGC/FCU-working` is false on battery-only; power the
+  aircraft and avionics.
+- **`SPDPush` is a silent no-op** unless the FMGC has a cruise speed and cost
+  index. Always verify `spd-managed`.
+- **`HDGPush` is a silent no-op** unless AP/FD is engaged and a valid active
+  waypoint exists. Verify `input/lat == 1`.
+- **`HDGPull` requires AP/FD.** Without it, the mode may not change; the tool
+  raises if `input/lat` is not 0 afterward.
+- **Do not write `input/kts`/`input/mach` in managed mode** expecting it to
+  stick. `ManagedSPD` rewrites them every 0.25 s. Use previews or pull first.
+- **Do not confuse `kts-show`/`mach-show` with `kts-display`/`mach-display`.**
+  The former are PFD idle-descent/ECON values; the latter are FCU window values.
+- **`show-spd` is inverse-looking:** `1` means show a value, `0` means dashes.
+  `fcu-spd-dash` is derived from `show-spd ne 1`.
+- **The managed SPD preview is 10 s; HDG/TRK and V/S are 45 s; ALT has no such
+  rule.**
+- **Altitude** is always selected; `ALTPush`/`ALTPull` in this sim change
+  vertical mode, not increment size.
+- **NAV indices are not one-to-one with A320 labels:** `nav[0]` is LS1/ILS,
+  `nav[2]` VOR1, `nav[3]` VOR2. The MCP's `nav 1/2` maps to `nav[0]/nav[1]`.
+- **Transponder auto-GROUND** while weight-on-wheels for ON/ALTITUDE.
+- **HTTP `/run.cgi` Nasal errors are not returned**; read back state. Use telnet
+  `nasal` if error text is needed.
+- **`/json` returns 404 for missing nodes**, and `d` below 1 is treated as 1.
+- **HTTP has no authentication**; never bind to `0.0.0.0`.
+- **MCP process caching:** editing `fg_pm.py` does not affect a running server;
+  reconnect/reload.
+- **FastMCP API drift:** use `list_tools()` for tests in 4.x; transport name
+  `streamable-http` is compatible across 2.x/4.x.
+- **A320-family merge sensitivity:** later managed-descent work touches the same
+  preview nodes. Re-check `ktsPreview`/`machPreview` initialization after
+  upstream merges.
+
+---
+
+## 11. Future roadmap
+
+Ordered by value and risk:
+
+1. `set_vertical_speed` / `set_fpa` (selected VS/FPA), with mode checks and
+   readback.
+2. `press_fcu_button` for LOC, APPR, EXPED, SPD/MACH, HDG/TRK, METRIC ALT.
+3. `set_autopilot` for AP1/AP2/A-THR/FD, verifying **output** engagement.
+4. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
+   event-driven PM callouts without polling.
+5. Checklist tools backed by `A32X-Checklists.xml`.
+6. A small MCDU toolset (keys/scratchpad/screenshot) only after the above is
+   stable.
+7. Human-priority/politeness: detect when the human is turning an FCU knob and
+   have the PM back off. Use a `/pm/writing` marker plus a property-change
+   listener to distinguish MCP writes from external changes.
+8. Optional voice loop (STT/TTS) outside MCP.
+
+---
+
+## 12. Change log
+
+- **2026-12-04** — Initial `fg_pm.py` prototype: HTTP-first, six tools, readback
+  and validation; mock end-to-end test passed; `a320-pm` added to OpenCode and
+  connected.
+- **2026-12-04** — README link to fpctl added.
+- **2026-12-08** — This `SKILL.md` created to capture the cross-repo context.
+
+When you change a behavior, property path, precondition, or launch step, update
+this file and the README together.
