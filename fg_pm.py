@@ -51,6 +51,8 @@ class FgLink:
 
     def __init__(self, base_url: str, timeout: float = 2.0) -> None:
         self.base_url = base_url.rstrip("/")
+        # Address portion for the fgfs --httpd hint, e.g. 127.0.0.1:5400.
+        self.httpd_addr = self.base_url.split("://", 1)[-1]
         self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
         self._lock = asyncio.Lock()
 
@@ -71,7 +73,7 @@ class FgLink:
         except httpx.HTTPError as exc:
             raise ToolError(
                 f"cannot reach FlightGear at {self.base_url}: {exc}. "
-                "Start fgfs with --httpd=127.0.0.1:8080."
+                f"Start fgfs with --httpd={self.httpd_addr}."
             ) from exc
 
         if response.status_code == 404:
@@ -118,7 +120,7 @@ class FgLink:
             if isinstance(response, httpx.HTTPError):
                 raise ToolError(
                     f"cannot reach FlightGear at {self.base_url}: {response}. "
-                    "Start fgfs with --httpd=127.0.0.1:8080."
+                    f"Start fgfs with --httpd={self.httpd_addr}."
                 ) from response
             if isinstance(response, Exception):
                 raise ToolError(f"error reading {paths[key]}: {response}")
@@ -250,16 +252,30 @@ RADIO_PATHS = {
     "transponder_power": "/systems/electrical/outputs/transponder",
 }
 
+# Labels for input/{lat,vert} (FCU selected) and output/{lat,vert} (engaged),
+# verified against ITAF.setLatMode/setVertMode in Nasal/FMGC/FMGC-b.nas of the
+# A320-family repo. Mode 9 = no mode (parked or FD/AP off).
 LAT_MODE_LABELS = {
     0: "HDG",
     1: "NAV",
     2: "LOC",
     3: "HDG_HLD",
+    4: "ALIGN",
+    5: "RWY",
+    9: "OFF",
 }
 
 VERT_MODE_LABELS = {
+    0: "ALT_HLD",
     1: "VS",
+    2: "GS",
+    3: "ALT_CAP",
+    4: "FLCH",
     5: "FPA",
+    6: "FLARE",
+    7: "TO_CLB",
+    8: "CLB_DES",
+    9: "OFF",
 }
 
 TRANSPONDER_MODES = ["OFF", "STANDBY", "TEST", "GROUND", "ON", "ALTITUDE"]
@@ -293,6 +309,8 @@ async def _fcu_snapshot() -> dict[str, Any]:
 
     lat_mode = inputs.get("lat")
     vert_mode = inputs.get("vert")
+    lat_engaged = outputs.get("lat")
+    vert_engaged = outputs.get("vert")
 
     return {
         "speed": {
@@ -308,12 +326,16 @@ async def _fcu_snapshot() -> dict[str, Any]:
             "deg": inputs.get("hdg"),
             "lat_mode": lat_mode,
             "lat_mode_label": LAT_MODE_LABELS.get(lat_mode, str(lat_mode)),
+            "lat_engaged": lat_engaged,
+            "lat_engaged_label": LAT_MODE_LABELS.get(lat_engaged, str(lat_engaged)),
             "value_shown": bool(custom.get("show-hdg")),
         },
         "altitude_ft": inputs.get("alt"),
         "vertical": {
             "mode": vert_mode,
             "mode_label": VERT_MODE_LABELS.get(vert_mode, str(vert_mode)),
+            "vert_engaged": vert_engaged,
+            "vert_engaged_label": VERT_MODE_LABELS.get(vert_engaged, str(vert_engaged)),
             "vs_fpm": inputs.get("vs"),
             "fpa_deg": inputs.get("fpa"),
         },
@@ -367,8 +389,9 @@ async def get_state() -> dict[str, Any]:
       sim      -- aircraft name, paused flag, sim elapsed time
       flight   -- airspeed, Mach, altitude, AGL, vertical speed, heading,
                   attitude, gear/flap position, master warning/caution
-      fcu      -- speed/heading/altitude/vertical targets and managed/selected
-                  state, AP/FD/A-THR engagement, and FMA texts
+      fcu      -- speed/heading/altitude/vertical targets, managed/selected
+                  state, engaged lateral/vertical modes, AP/FD/A-THR
+                  engagement, and FMA texts
       radios   -- COM1/2/3, NAV1/2, transponder code and mode
     """
     sim, flight, fcu, radios = await asyncio.gather(

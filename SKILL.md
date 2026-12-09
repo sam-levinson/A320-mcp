@@ -258,9 +258,9 @@ Key FCU properties:
 | `input/kts-show` | INT | PFD idle-descent/ECON display; unrelated to the FCU window. |
 | `input/mach-show` | DOUBLE | PFD idle-descent/ECON display; unrelated to the FCU window. |
 | `input/hdg` | INT | Selected heading. |
-| `input/lat` | INT | Lateral mode: `0` HDG, `1` NAV, `2` LOC, `3` transient HDG-HLD sync. |
+| `input/lat` | INT | Lateral mode: `0` HDG, `1` NAV, `2` LOC, `3` transient HDG-HLD sync, `4` ALIGN, `5` RWY (T/O), `9` none. |
 | `input/alt` | INT | Selected altitude in feet. |
-| `input/vert` | INT | Vertical mode: `1` VS, `5` FPA, plus other FMGC modes. |
+| `input/vert` | INT | Vertical mode: `0` ALT HLD, `1` VS, `2` G/S, `3` ALT CAP, `4` FLCH, `5` FPA, `6` FLARE, `7` T/O CLB, `8` CLB/DES, `9` none. |
 | `input/vs` | INT | Selected vertical speed in fpm. |
 | `input/fpa` | DOUBLE | Selected flight path angle in degrees. |
 | `custom/show-spd` | BOOL | `1` = show a value; `0` = dashes. |
@@ -541,8 +541,10 @@ Global config lives at `~/.config/opencode/opencode.json`. The `a320-pm` entry:
 Verify with `opencode mcp list` (expect `✓ a320-pm connected`) or `/mcps`.
 
 Code changes are **not** picked up by a running MCP process. Reconnect/reload
-the server after editing `fg_pm.py` (OpenCode reloads config changes; re-adding
-the server or restarting the service forces a fresh process).
+the server after editing `fg_pm.py`. Re-writing identical config (e.g. re-running
+`opencode mcp add`) may **not** restart the process; toggling the entry's
+`disabled` field on and then off in the config file reliably forces a fresh
+process (verified 2026-12-09).
 
 ### 8.5 Ground test
 
@@ -681,6 +683,15 @@ Ordered by value and risk:
   in the global `a320-pm` OpenCode entry updated to `http://127.0.0.1:5400`;
   examples in this file and the README now use 5400 (the `fg_pm.py` code
   default remains 8080).
+- **2026-12-09** — Full ground test run against the live aircraft: all six tools
+  passed with readback verification, managed speed exercised the PR #397 path
+  (dashes + dot, `ManagedSPD` live at 145 kt), and the ground-arm behavior of
+  the `input/lat` listener explained blank FMA text while parked. Follow-up
+  `fg_pm.py` polish: the FCU snapshot now reports engaged lateral/vertical
+  modes (`lat_engaged`/`vert_engaged` from `output/*`), the mode-label maps
+  were extended and grounded in `ITAF.setLatMode`/`setVertMode` (including
+  `9: OFF`), and the FlightGear-unreachable hint now prints the configured
+  `--httpd` address instead of hardcoded 8080.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
