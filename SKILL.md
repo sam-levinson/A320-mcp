@@ -19,10 +19,12 @@ verified facts and exact property names over recollection.
 **A320-mcp** is a small Python **FastMCP** server that lets an LLM act as **pilot
 monitoring (PM)** for an Airbus A320-family aircraft in FlightGear.
 
-- The human is **pilot flying (PF)** and owns the stick, throttles, rudder,
-  brakes, gear, and flaps.
+- The human is **pilot flying (PF)** and owns the stick, thrust levers,
+  rudder, and brakes. Per Airbus CRM the thrust levers permanently belong to
+  the PF.
 - The LLM/PM handles non-latency-critical duties: reading state, setting FCU
-  targets, tuning radios, setting the transponder, and reporting back.
+  targets, tuning radios, setting the transponder, selecting flaps on the
+  PF's command (gear is planned the same way), and reporting back.
 - The PM is **request-driven**, not autonomous. Autonomy and policy live outside
   the MCP layer for now.
 - The server talks to FlightGear over its built-in HTTP interface, using the
@@ -394,6 +396,45 @@ The A320 Web MCDU demonstrates the pattern:
 
 Do not add MCDU tools until the FCU/radio toolset is stable.
 
+### 6.9 Flaps
+
+Verified against `Systems/a320-fcs.xml` (property-rule chain) and
+`Models/Instruments/Upper-ECAM/Upper-ECAM.nas` (display):
+
+- `/controls/flight/flaps` — the lever (0–1 analog; five detents at 0.2
+  steps: 0, 0.2, 0.4, 0.6, 0.8). fpctl writes `0.2 * leverPos` (fpctl.ino);
+  `set_flaps` writes the same values, so all three control paths (3D cockpit,
+  hardware, MCP) agree.
+- `/controls/flight/flaps-fixed` — the lever rounded to 4 decimals (a
+  float-noise guard, not a quantizer).
+- `/controls/flight/flaps-input` — quantized lever, 0..4: 0 = 0, 1 = 1/1+F,
+  2 = 2, 3 = 3, 4 = FULL. Thresholds [0.2,0.4), [0.4,0.6), [0.6,0.8), >=0.8.
+- `/controls/flight/flaps-1f-enable` — flip-flop selecting 1 vs 1+F. Reset
+  when the lever leaves detent 1 or IAS >= 210 kt (flaps auto-retract, per
+  FCOM). Armed on the 0->1 edge at IAS <= 100 kt, or on the 2/3/FULL->1 edge
+  below 210 kt. Arming is transition-conditional: decelerating through
+  100 kt while already in config 1 does NOT re-arm 1+F.
+- `/controls/flight/flaps-pos` — resolved configuration, 0..5: 0 up,
+  1 conf 1, 2 conf 1+F, 3 conf 2, 4 conf 3, 5 FULL. Drives the FMGC
+  (VFE/approach phase) and the ECAM text.
+- `/controls/flight/flaps-cmd`, `slats-cmd` — commanded surface degrees:
+  flaps 0/10/15/20/40 (FULL clipped by `/options/maxflap` — observed 35 in
+  Bob's install), slats 0/18/22/27. Since `fcs/flap-pos-norm` normalizes by
+  40, the norm tops out at 0.875 at FULL; read the degree properties.
+- Actual surface positions are in degrees: `/fdm/jsbsim/fcs/flap-pos-deg`
+  (0–40) and `/fdm/jsbsim/fcs/slat-pos-deg` (0–27), with normalized twins at
+  `fcs/flap-pos-norm` / `fcs/slat-pos-norm`. Note:
+  `/surface-positions/flap-pos-norm` is read by FMGC-b but never written by
+  this aircraft — do not use it for state.
+- Travel is hydraulic-rate-limited (`fcs/flap-pos-rate`, `fcs/slat-pos-rate`,
+  default 0.0 deg/s). Flaps move with green and/or yellow >= 1500 psi
+  (1.17 deg/s with both systems and both SFCC units; 0.583 with one system);
+  slats need blue and/or green >= 1500 psi plus SFCC availability. With
+  engines off and electric pumps off, a flap selection is stored (config and
+  commands) but the surfaces do not move until pressure is available.
+- The upper ECAM displays `flaps-pos` directly: blank, `1`, `1+F`, `2`, `3`,
+  `FULL`.
+
 ---
 
 ## 7. The MCP server: `fg_pm.py`
@@ -408,14 +449,17 @@ Do not add MCDU tools until the FCU/radio toolset is stable.
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
 | `tune_radio` | `(kind="com"|"nav", radio, mhz)` | COM1–3 or NAV1–2 active frequency; validates ranges; verifies. |
 | `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
+| `set_flaps` | `(position)` | FLAPS lever detent 0/1/2/3/"FULL"; writes the same value fpctl sends; waits for the derived chain (`flaps-input` -> flip-flop -> `flaps-pos` -> cmds) to settle; reports the resolved config and surface positions; surface travel is async, confirm via `get_state`. |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
 
 ### 7.2 Design rules
 
-1. **No flight controls.** No tools for ailerons, elevator, rudder, throttles,
-   brakes, gear, or flaps. The human PF owns them.
+1. **No primary flight controls or thrust.** No tools for ailerons, elevator,
+   rudder, thrust levers, or brakes — the PF owns them permanently.
+   Configuration actions the real PM executes on the PF's call are in scope
+   (flaps now; gear planned); the PM sets them only when commanded.
 2. **Use the aircraft's entry points.** Prefer `fcu.FCUController.*`, `rmp.*`,
    `atc.*` over raw property writes. Raw writes bypass mode bookkeeping.
 3. **Verify every write.** `/run.cgi` returning `ok.` does not mean the Nasal
@@ -434,11 +478,12 @@ preconditions, side effects, and failure modes.
 
 - `FgLink`: HTTP transport, lock, JSON reads/writes, Nasal execution, error
   translation.
-- Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`.
+- Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`, `FLAP_PATHS`
+  (plus the flap lever/config maps in the flaps section).
 - Adapter helpers: `_require_fcu`, `_fcu_snapshot`, `_radio_snapshot`,
-  `_check_range`, `_as_float`.
+  `_flap_snapshot`, `_flap_selection_matches`, `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
-  `set_transponder`.
+  `set_transponder`, `set_flaps`.
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -565,6 +610,7 @@ get_state()
 set_altitude(feet=24000)
 set_speed(knots=250, mode="selected")
 set_heading(degrees=280, mode="selected")
+set_flaps(position=1)
 tune_radio(kind="com", radio=1, mhz=121.8)
 set_transponder(code="4271", mode="ALTITUDE")
 get_state()
@@ -575,6 +621,9 @@ Expected notes:
 - `set_altitude` rounds to 100 ft.
 - Transponder mode may read back `GROUND` on the ground.
 - `set_speed`/`set_heading` return the full FCU snapshot after the change.
+- While parked, `set_flaps(1)` resolves to 1+F (IAS <= 100 kt); expect config
+  `1+F` in the readback and on the ECAM. The tool reports surface positions
+  but does not wait for surface travel.
 - A failure should explain which precondition is missing.
 
 ---
@@ -635,6 +684,12 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   rule.**
 - **Altitude** is always selected; `ALTPush`/`ALTPull` in this sim change
   vertical mode, not increment size.
+- **Flaps 1 vs 1+F arming is transition-conditional** (0->1 at <=100 kt,
+  2/3/FULL->1 below 210 kt); decelerating through 100 kt while already in
+  config 1 does not re-arm 1+F. Reset at 210 kt or when leaving detent 1.
+- **Flap readback is two-stage:** `flaps-input`/`flaps-pos`/commands are
+  per-frame property rules (settle within ~0.2 s); the surfaces themselves
+  travel for seconds — confirm via `get_state` or the ECAM.
 - **NAV indices are not one-to-one with A320 labels:** `nav[0]` is LS1/ILS,
   `nav[2]` VOR1, `nav[3]` VOR2. The MCP's `nav 1/2` maps to `nav[0]/nav[1]`.
 - **Transponder auto-GROUND** while weight-on-wheels for ON/ALTITUDE.
@@ -658,17 +713,19 @@ Ordered by value and risk:
 
 1. `set_vertical_speed` / `set_fpa` (selected VS/FPA), with mode checks and
    readback.
-2. `press_fcu_button` for LOC, APPR, EXPED, SPD/MACH, HDG/TRK, METRIC ALT.
-3. `set_autopilot` for AP1/AP2/A-THR/FD, verifying **output** engagement.
-4. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
+2. `set_gear`: PM action on the PF's call, same pattern as `set_flaps`, with
+   a weight-on-wheels guard on UP selection and transit readback.
+3. `press_fcu_button` for LOC, APPR, EXPED, SPD/MACH, HDG/TRK, METRIC ALT.
+4. `set_autopilot` for AP1/AP2/A-THR/FD, verifying **output** engagement.
+5. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
    event-driven PM callouts without polling.
-5. Checklist tools backed by `A32X-Checklists.xml`.
-6. A small MCDU toolset (keys/scratchpad/screenshot) only after the above is
+6. Checklist tools backed by `A32X-Checklists.xml`.
+7. A small MCDU toolset (keys/scratchpad/screenshot) only after the above is
    stable.
-7. Human-priority/politeness: detect when the human is turning an FCU knob and
+8. Human-priority/politeness: detect when the human is turning an FCU knob and
    have the PM back off. Use a `/pm/writing` marker plus a property-change
    listener to distinguish MCP writes from external changes.
-8. Optional voice loop (STT/TTS) outside MCP.
+9. Optional voice loop (STT/TTS) outside MCP.
 
 ---
 
@@ -692,6 +749,17 @@ Ordered by value and risk:
   were extended and grounded in `ITAF.setLatMode`/`setVertMode` (including
   `9: OFF`), and the FlightGear-unreachable hint now prints the configured
   `--httpd` address instead of hardcoded 8080.
+- **2026-12-09** — Added `set_flaps` (detents 0/1/2/3/FULL): a PM action on
+  the PF's command, per the CRM review — thrust levers stay PF-only
+  permanently; gear is planned next. `get_state` flight block now reports
+  the flap lever, resolved configuration (1 vs 1+F included), surface
+  commands, and surface positions. The flap model was verified against
+  `Systems/a320-fcs.xml` and the ECAM rendering; docs now use "thrust
+  levers" (Airbus vernacular) rather than "throttles".
+- **2026-12-09** — Live transit tests with engines at idle (hydraulics up):
+  `set_flaps(1)` — surfaces to 10°/18° at the commanded 1.17/1.35 deg/s, and
+  `set_flaps("FULL")` — to 35°/27°, resolving `/options/maxflap` = 35. Flap
+  selection and transit behavior fully match the FCS model.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
