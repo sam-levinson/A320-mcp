@@ -45,7 +45,7 @@ python3 -m venv .venv
 Add `--httpd` to your normal command line:
 
 ```sh
-fgfs --httpd=127.0.0.1:8080 \
+fgfs --httpd=127.0.0.1:5400 \
      --aircraft=A320neo-PW \
      ...your usual options...
 ```
@@ -58,8 +58,8 @@ server does not need them.
 Verify the interface before involving MCP:
 
 ```sh
-curl -s 'http://127.0.0.1:8080/json/sim/aircraft?d=1'
-curl -s 'http://127.0.0.1:8080/json/it-autoflight/input?d=1'
+curl -s 'http://127.0.0.1:5400/json/sim/aircraft?d=1'
+curl -s 'http://127.0.0.1:5400/json/it-autoflight/input?d=1'
 ```
 
 ## Run the MCP server
@@ -101,7 +101,7 @@ project directory:
           "/home/bmader/swapdisk/A320-mcp/fg_pm.py"
         ],
         "environment": {
-          "FG_HTTP": "http://127.0.0.1:8080"
+          "FG_HTTP": "http://127.0.0.1:5400"
         }
       }
     }

@@ -73,7 +73,9 @@ Do not confuse `/home/bmader/claude/fpctl` (hardware) with
 - OpenCode `v2.4.4`.
 - Display `:0` is present; `xvfb-run` is not installed.
 - MCP server `a320-pm` is configured globally in
-  `~/.config/opencode/opencode.json` and reports `connected`.
+  `~/.config/opencode/opencode.json` with `FG_HTTP=http://127.0.0.1:5400`
+  (Bob's FG httpd port; the `fg_pm.py` code default is 8080) and reports
+  `connected`.
 
 ---
 
@@ -88,7 +90,7 @@ fg_pm.py  (FastMCP, Python)
       |
       |  HTTP /json, POST /json, POST /run.cgi?value=nasal
       v
-FlightGear HTTP server (--httpd=127.0.0.1:8080)
+FlightGear HTTP server (--httpd=127.0.0.1:5400)
       |
       |  property tree + Nasal
       v
@@ -141,13 +143,13 @@ back.
 #### HTTP examples
 
 ```sh
-curl -s 'http://127.0.0.1:8080/json/it-autoflight/input?d=1' | jq
-curl -s 'http://127.0.0.1:8080/json/sim/aircraft?d=1'
+curl -s 'http://127.0.0.1:5400/json/it-autoflight/input?d=1' | jq
+curl -s 'http://127.0.0.1:5400/json/sim/aircraft?d=1'
 
-curl -s -X POST 'http://127.0.0.1:8080/json/it-autoflight/input/alt' \
+curl -s -X POST 'http://127.0.0.1:5400/json/it-autoflight/input/alt' \
   -H 'Content-Type: application/json' -d '{"value":24000}'
 
-curl -s -X POST 'http://127.0.0.1:8080/run.cgi?value=nasal' \
+curl -s -X POST 'http://127.0.0.1:5400/run.cgi?value=nasal' \
   -H 'Content-Type: application/json' \
   -d '{"children":[{"name":"script","value":"fcu.FCUController.SPDPull();"}]}'
 ```
@@ -480,7 +482,7 @@ The interfaces coexist; they use different ports:
 
 ```sh
 fgfs \
-  --httpd=127.0.0.1:8080 \
+  --httpd=127.0.0.1:5400 \
   --telnet=5401 \
   --allow-nasal-from-sockets \
   --generic=serial,out,3,/dev/ttyUSB0,115200,fpctl \
@@ -490,13 +492,13 @@ fgfs \
 
 Then run `bin/nasalx.sh` from the fpctl repo in the background as usual.
 
-- `8080` — HTTP for MCP.
+- `5400` — HTTP for MCP.
 - `5401` — telnet for `nasalx.sh` / fpctl.
 - `/dev/ttyUSB0` — fpctl serial protocol; adjust if needed.
 - `--allow-nasal-from-sockets` is for fpctl's telnet Nasal; the MCP server uses
   HTTP `/run.cgi` and does not require it.
 
-For a pure MCP test, only `--httpd=127.0.0.1:8080` is needed.
+For a pure MCP test, only `--httpd=127.0.0.1:5400` is needed.
 
 ### 8.3 Run the MCP server
 
@@ -528,7 +530,7 @@ Global config lives at `~/.config/opencode/opencode.json`. The `a320-pm` entry:
           "/home/bmader/swapdisk/A320-mcp/fg_pm.py"
         ],
         "environment": {
-          "FG_HTTP": "http://127.0.0.1:8080"
+          "FG_HTTP": "http://127.0.0.1:5400"
         }
       }
     }
@@ -601,8 +603,8 @@ runner.
 
 ### 9.2 Live test
 
-1. Start FG with `--httpd=127.0.0.1:8080`.
-2. Confirm `curl -s http://127.0.0.1:8080/json/sim/aircraft?d=1`.
+1. Start FG with `--httpd=127.0.0.1:5400`.
+2. Confirm `curl -s http://127.0.0.1:5400/json/sim/aircraft?d=1`.
 3. Confirm `opencode mcp list` shows the server connected.
 4. Run the ground sequence above.
 5. Check that the 3D FCU and fpctl displays agree with the readback.
@@ -675,6 +677,10 @@ Ordered by value and risk:
   connected.
 - **2026-12-04** — README link to fpctl added.
 - **2026-12-08** — This `SKILL.md` created to capture the cross-repo context.
+- **2026-12-09** — FG httpd moved to port 5400 in Bob's launch setup. `FG_HTTP`
+  in the global `a320-pm` OpenCode entry updated to `http://127.0.0.1:5400`;
+  examples in this file and the README now use 5400 (the `fg_pm.py` code
+  default remains 8080).
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
