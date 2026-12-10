@@ -513,7 +513,9 @@ preconditions, side effects, and failure modes.
 ### 7.3 Code map
 
 - `FgLink`: HTTP transport, lock, JSON reads/writes, Nasal execution, error
-  translation.
+  translation. Its per-request timeout defaults to 10 s and is configurable
+  via `FG_TIMEOUT` / `--timeout`; FlightGear only services HTTP in its main
+  loop, so a CPU-starved sim answers slowly and the client must be patient.
 - Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`, `FLAP_PATHS`,
   `GEAR_PATHS` (plus the flap lever/config and gear lever maps in their
   sections).
@@ -595,6 +597,7 @@ Environment variables:
 | Variable | Default |
 | --- | --- |
 | `FG_HTTP` | `http://127.0.0.1:8080` |
+| `FG_TIMEOUT` | `10` (seconds per HTTP request) |
 | `MCP_HOST` | `127.0.0.1` |
 | `MCP_PORT` | `8765` |
 
@@ -741,6 +744,13 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
 - **Use `/fdm/jsbsim/position/wow` for air/ground logic** (what
   `controls.gearDown` checks); per-gear `/gear/gear[N]/wow` lifts nose-first
   at rotation.
+- **FlightGear services HTTP in its main loop.** Under CPU contention
+  (Bob's background workloads) the httpd queues requests — the accept
+  backlog grows and answers arrive in seconds. "Cannot reach FlightGear"
+  during a busy session usually means contention, not a dead sim. The
+  client default is a patient 10 s per request (`FG_TIMEOUT` /
+  `--timeout`); verified live 2026-12-10 after the 2 s default failed
+  repeatedly while a 1.5 s patient curl succeeded.
 - **NAV indices are not one-to-one with A320 labels:** `nav[0]` is LS1/ILS,
   `nav[2]` VOR1, `nav[3]` VOR2. The MCP's `nav 1/2` maps to `nav[0]/nav[1]`.
 - **Transponder auto-GROUND** while weight-on-wheels for ON/ALTITUDE.
@@ -816,6 +826,16 @@ Ordered by value and risk:
   `controls.gearDown(±1)` entry point, same as fpctl; never a direct
   `lever-cockpit` write. `get_state` flight block now reports the lever,
   command, air/ground state, and per-leg positions.
+- **2026-12-10** — Airborne gear tests passed: gate refusal + benign verify,
+  three-green extension in ~16–18 s (mains the long pole, 0.0625/s), up-and-
+  locked retraction in ~11–12 s (mains lead at 0.1111/s, nose 0.0952/s).
+  Transponder auto-flipped GROUND→ALTITUDE at liftoff and the FMA came
+  alive (LNAV / ALT HLD), confirming the WOW mechanism and engaged-mode
+  labels. Per-leg gear rates corrected in the docs (previous figures were
+  nose-channel only). Client HTTP timeout raised from a hard-coded 2 s to a
+  configurable patient default (10 s, `FG_TIMEOUT` / `--timeout`) after
+  repeated timeouts during CPU contention while patient direct requests
+  succeeded.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

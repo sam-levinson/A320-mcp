@@ -87,6 +87,7 @@ Configuration:
 | Variable / flag | Default | Meaning |
 | --- | --- | --- |
 | `FG_HTTP` / `--fg-url` | `http://127.0.0.1:8080` | FlightGear HTTP base URL |
+| `FG_TIMEOUT` / `--timeout` | `10` | Seconds FlightGear has to answer each HTTP request; raise it when the sim runs under heavy CPU load |
 | `MCP_HOST` / `--host` | `127.0.0.1` | MCP HTTP bind address (with `--http`) |
 | `MCP_PORT` / `--port` | `8765` | MCP HTTP port (with `--http`) |
 
@@ -168,7 +169,7 @@ Notes:
 
 | Symptom | Likely cause |
 | --- | --- |
-| `cannot reach FlightGear at ...` | `--httpd` not enabled, wrong host/port, or FG not running |
+| `cannot reach FlightGear at ...` | `--httpd` not enabled, wrong host/port, or FG not running; also a busy sim starving its HTTP server — raise `FG_TIMEOUT` |
 | `FlightGear property not found` | Wrong aircraft loaded, or A320 systems not initialized yet |
 | `The FCU is not working` | Aircraft unpowered, avionics off, or FCU not yet initialized |
 | `managed speed unavailable` | No CRZ speed / cost index in the FMGC; use selected |

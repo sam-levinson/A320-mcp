@@ -27,6 +27,10 @@ or over Streamable HTTP:
 
 Environment variables:
     FG_HTTP     FlightGear HTTP base URL (default http://127.0.0.1:8080)
+    FG_TIMEOUT  Seconds to wait for each FlightGear HTTP request
+                (default 10). FlightGear services HTTP in its main loop, so
+                a CPU-starved sim answers slowly; raise this if tools time
+                out while the sim is busy.
     MCP_HOST    HTTP bind address when --http is used (default 127.0.0.1)
     MCP_PORT    HTTP port when --http is used (default 8765)
 """
@@ -45,12 +49,13 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 FG_HTTP = os.getenv("FG_HTTP", "http://127.0.0.1:8080")
+FG_TIMEOUT = float(os.getenv("FG_TIMEOUT", "10"))
 
 
 class FgLink:
     """Thin async client for FlightGear's /json and /run.cgi endpoints."""
 
-    def __init__(self, base_url: str, timeout: float = 2.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 10.0) -> None:
         self.base_url = base_url.rstrip("/")
         # Address portion for the fgfs --httpd hint, e.g. 127.0.0.1:5400.
         self.httpd_addr = self.base_url.split("://", 1)[-1]
@@ -177,7 +182,7 @@ class FgLink:
             )
 
 
-FG = FgLink(FG_HTTP)
+FG = FgLink(FG_HTTP, timeout=FG_TIMEOUT)
 
 INSTRUCTIONS = """\
 You are the pilot monitoring (PM) for an Airbus A320 in FlightGear.
@@ -936,6 +941,13 @@ def main() -> None:
         help="FlightGear HTTP base URL (default: %(default)s)",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=float(os.getenv("FG_TIMEOUT", "10")),
+        help="seconds FlightGear has to answer each HTTP request "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
         "--http",
         action="store_true",
         help="serve Streamable HTTP instead of stdio",
@@ -953,7 +965,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    FG = FgLink(args.fg_url)
+    FG = FgLink(args.fg_url, timeout=args.timeout)
 
     if args.http:
         mcp.run(
