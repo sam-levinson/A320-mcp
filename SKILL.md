@@ -758,6 +758,20 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Pause freezes the FDM, not the API.** While paused, FlightGear still
+  services HTTP/telnet and executes Nasal, but JSBSim FCS property rules
+  and actuators are frozen. Property writes and `/run.cgi` commands land
+  instantly (levers latch), while derived chains (`flaps-input`/`flaps-pos`,
+  the gear operational `lever`, surface commands) wait for frames —
+  verified live 2026-12-10: `set_gear("down")` while paused latched the
+  lever to DOWN but the operational command stayed "up", the tool's
+  settle-verification correctly failed, and on unpause the gear extended
+  to three-green with no further command — the queued physical action,
+  verified end to end (legs to [1,1,1] about 16 s after time resumed).
+  Treat "did not settle" plus `sim/freeze/master` true as this signature:
+  half-applied state, deferred execution on unpause. (One sample also
+  caught freeze/master still true with the FDM already running — the flag
+  can race the actual FDM state around the unpause keystroke.)
 - **Use only the canonical fpctl repo, `~/swapdisk/fpctl`.** Analyzing a
   stale local copy of the repo produced a wrong snap-back prediction on
   2026-12-10 (the stale copy mapped the serial protocol to `kts`/`mach`
@@ -860,6 +874,14 @@ Ordered by value and risk:
   read `kts-display`/`mach-display`, and the "ALT managed dot" is
   upstream commit `7b132e8`. Docs now reference `~/swapdisk/fpctl` as the
   one and only fpctl copy.
+- **2026-12-10** — Pause-trap test (sim frozen at Bob's request):
+  `set_gear("down")` while paused latched the lever to DOWN but the frozen
+  FCS left the operational command "up"; the tool's settle-verification
+  correctly rejected the half-applied state instead of reporting a false
+  success. **Verified on unpause: the latched lever executed — the gear
+  extended to three-green with no further tool call**, confirming the
+  queued-action mechanism end to end. Proposed follow-up: pause-aware
+  settle errors in the write tools.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
