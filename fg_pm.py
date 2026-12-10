@@ -3,9 +3,9 @@
 
 This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
 over MCP: reading the aircraft state, setting FCU targets, tuning radios,
-setting the transponder, and selecting flaps on the pilot flying's command.
-The human remains pilot flying; there are no tools here for the stick, thrust
-levers, rudder, or brakes.
+setting the transponder, and selecting flaps and gear on the pilot flying's
+command. The human remains pilot flying; there are no tools here for the
+stick, thrust levers, rudder, or brakes.
 
 It talks to FlightGear's built-in HTTP interface (the "Phi" interface):
 
@@ -184,8 +184,9 @@ You are the pilot monitoring (PM) for an Airbus A320 in FlightGear.
 
 The human is pilot flying (PF) and owns the stick, thrust levers, rudder, and
 brakes. Use these tools only for PM duties: reading state, setting FCU
-targets, tuning radios, setting the transponder, and selecting flaps when the
-PF commands a configuration change. Do not change configuration unrequested.
+targets, tuning radios, setting the transponder, and selecting flaps and
+gear when the PF commands a configuration change. Do not change
+configuration unrequested.
 
 Before changing anything, call get_state if you do not already know the current
 mode and targets. After every change, read the returned state back and report
@@ -197,7 +198,8 @@ modes for explicit targets, because managed targets come from the FMGC.
 Be concise and use standard Airbus phraseology: "Speed 250 selected", "Heading
 280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on. For flaps
 read back the lever position, then the resolved configuration once known:
-"Flaps 1... 1+F".
+"Flaps 1... 1+F". For gear read back the selection, then leg state once
+known: "Gear up... three green".
 """
 
 
@@ -392,21 +394,24 @@ async def get_state() -> dict[str, Any]:
     Use this before and after PM actions. The result includes:
       sim      -- aircraft name, paused flag, sim elapsed time
       flight   -- airspeed, Mach, altitude, AGL, vertical speed, heading,
-                  attitude, gear position, flaps (lever, resolved
-                  configuration, surface positions), master warning/caution
+                  attitude, flaps (lever, resolved configuration, surfaces),
+                  gear (lever, command, leg positions), master
+                  warning/caution
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
       radios   -- COM1/2/3, NAV1/2, transponder code and mode
     """
-    sim, flight, fcu, radios, flaps = await asyncio.gather(
+    sim, flight, fcu, radios, flaps, gear = await asyncio.gather(
         FG.get_many(SIM_PATHS),
         FG.get_many(FLIGHT_PATHS),
         _fcu_snapshot(),
         _radio_snapshot(),
         _flap_snapshot(),
+        _gear_snapshot(),
     )
     flight["flaps"] = flaps
+    flight["gear"] = gear
     return {"sim": sim, "flight": flight, "fcu": fcu, "radios": radios}
 
 
@@ -795,6 +800,125 @@ async def set_flaps(
             "Is the A320-family aircraft loaded and its FCS rules running?"
         )
     return {"flaps": snap}
+
+
+# ---------------------------------------------------------------------------
+# Gear
+# ---------------------------------------------------------------------------
+
+# Gear lever model (verified in Nasal/controls-override.nas and
+# Systems/a320-fcs.xml of the A320-family repo):
+#   /controls/gear/lever-cockpit  0 = UP latched, 1 = up-side gate,
+#                                 2 = down-side gate, 3 = DOWN latched.
+#   /controls/gear/lever          operational command: 0 = up, 1 = down,
+#                                 derived by an FCS switch from lever-cockpit.
+# controls.gearDown(-1)/(1) is the aircraft's own latched entry point (the
+# same call fpctl sends): it absorbs an UP selection on the ground exactly
+# like the real lever latch. /fdm/jsbsim/position/wow is the air/ground
+# logic the latch itself checks. Never write lever-cockpit directly: a raw
+# write bypasses the ground latch.
+GEAR_LEVER_LABELS = {
+    0: "UP",
+    1: "UP (unlatched)",
+    2: "DOWN (unlatched)",
+    3: "DOWN",
+}
+
+GEAR_PATHS = {
+    "lever_cockpit": "/controls/gear/lever-cockpit",
+    "command": "/controls/gear/lever",
+    "wow": "/fdm/jsbsim/position/wow",
+    "leg_nose": "/fdm/jsbsim/gear/unit[0]/pos-norm",
+    "leg_left": "/fdm/jsbsim/gear/unit[1]/pos-norm",
+    "leg_right": "/fdm/jsbsim/gear/unit[2]/pos-norm",
+}
+
+
+async def _gear_snapshot() -> dict[str, Any]:
+    """Lever position, commanded gear, air/ground state, and leg positions."""
+    raw = await FG.get_many(GEAR_PATHS)
+    lever = raw.get("lever_cockpit")
+    command = raw.get("command")
+    legs = [
+        raw.get("leg_nose"),
+        raw.get("leg_left"),
+        raw.get("leg_right"),
+    ]
+    if all(leg is not None for leg in legs):
+        if all(leg >= 0.99 for leg in legs):
+            legs_state = "down and locked"
+        elif all(leg <= 0.01 for leg in legs):
+            legs_state = "up and locked"
+        else:
+            legs_state = "in transit"
+    else:
+        legs_state = None
+    return {
+        "lever_cockpit": lever,
+        "lever_label": GEAR_LEVER_LABELS.get(lever, str(lever)),
+        "command": "up" if command == 0 else "down" if command == 1 else command,
+        "weight_on_wheels": bool(raw.get("wow")),
+        "legs": legs,
+        "legs_state": legs_state,
+    }
+
+
+@mcp.tool
+async def set_gear(command: Literal["up", "down"]) -> dict[str, Any]:
+    """Select the landing gear lever UP or DOWN (a pilot-monitoring action,
+    performed on the pilot flying's command).
+
+    Args:
+        command: "up" or "down".
+
+    Gear UP is refused while weight-on-wheels: the A320 gear lever latches
+    on the ground and no override is offered. Select gear up after liftoff
+    with a positive rate of climb.
+
+    The command goes through the aircraft's own latched entry point
+    (controls.gearDown), the same call the fpctl hardware makes — never a
+    direct lever write. With green hydraulic pressure the legs lock down in
+    about 16 s (mains; the nose arrives in about 12 s) and lock up in about
+    10.5 s (nose; the mains are faster, about 9 s); this tool verifies the
+    lever selection and reports the leg positions; confirm travel later via
+    get_state (flight.gear), the ECAM, or the gear lights.
+    """
+    if command not in ("up", "down"):
+        raise ToolError('gear command must be "up" or "down"')
+
+    before = await _gear_snapshot()
+    if command == "up" and before["weight_on_wheels"]:
+        raise ToolError(
+            "Unable gear up: weight-on-wheels. The gear lever latches on "
+            "the ground; select gear up after liftoff and positive climb. "
+            f"No change made (lever is {before['lever_label']}, legs "
+            f"{before['legs_state']})."
+        )
+
+    await FG.nasal(
+        "controls.gearDown(-1);" if command == "up" else "controls.gearDown(1);"
+    )
+
+    snap = None
+    for _ in range(20):
+        snap = await _gear_snapshot()
+        ok_command = snap["command"] == command
+        ok_lever = (
+            snap["lever_cockpit"] == 0
+            if command == "up"
+            else snap["lever_cockpit"] in (2, 3)
+        )
+        if ok_command and ok_lever:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise ToolError(
+            "gear selection did not settle "
+            f"(lever={snap.get('lever_cockpit')!r}, "
+            f"command={snap.get('command')!r}). "
+            "Is the A320-family aircraft loaded and its FCS rules running?"
+        )
+    return {"gear": snap}
 
 
 # ---------------------------------------------------------------------------
