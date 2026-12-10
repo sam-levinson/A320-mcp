@@ -55,17 +55,18 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 
 ## 3. Repositories and paths
 
-| Path | Role | Current state (2026-12-08) |
+| Path | Role | Current state (2026-12-10) |
 | --- | --- | --- |
-| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | HEAD `4c515e5`; `fg_pm.py`, `requirements.txt`, `.gitignore`, `README.md`, `.venv/` |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | HEAD `51cef61`; eight tools including flaps and gear; patient HTTP timeout (`FG_TIMEOUT`) |
 | `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
-| `~/claude/fpctl` | Finished ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `4dee667` (2026-03-10); uncommitted `src/fpctl.ino` view-panning smoothing work |
+| `~/swapdisk/fpctl` | Bob's ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `c2bb952`, clean, current with upstream `main`; `fgfs/Protocol/fpctl.xml` matches the deployed file (fields 17/18 = `kts-display`/`mach-display`, field 21 = ALT managed dot) |
 
 Upstream A320-family: `https://github.com/legoboyvdlp/A320-family`.
 Bob's fork: `https://github.com/swapdisk/A320-family`.
 fpctl: `https://github.com/swapdisk/fpctl`.
 
-Do not confuse `/home/bmader/claude/fpctl` (hardware) with
+Use `~/swapdisk/fpctl` as the one and only fpctl reference; never any
+other local copy. Do not confuse it (hardware) with
 `/home/bmader/swapdisk/A320-mcp` (this MCP server).
 
 ### Environment snapshot
@@ -321,7 +322,13 @@ Behavior in the current A320-family `dev`:
   active preview.
 - `a320-indicators.xml` derives `fcu-spd-dash` from `show-spd ne 1` and
   defines `kts-display`/`mach-display` switches (preview when
-  `spd-managed eq 1`, actual otherwise).
+  `spd-managed eq 1`, actual otherwise). **The fpctl serial protocol reads
+  `kts-display`/`mach-display`** — both in the deployed
+  `/usr/share/flightgear/Protocol/fpctl.xml` and in the canonical repo
+  (`~/swapdisk/fpctl/fgfs/Protocol/fpctl.xml`, fields 17/18, plus a field
+  21 "ALT managed dot") — so the hardware mirrors managed previews
+  correctly: a knob-turn preview holds on the OLED for the full 10 s with
+  no snap-back, empirically verified 2026-12-10.
 - `a320.flightdeck.xml` reads `kts-display`/`mach-display` for the FCU text and
   gates the text visibility on `show-spd`.
 
@@ -751,6 +758,13 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Use only the canonical fpctl repo, `~/swapdisk/fpctl`.** Analyzing a
+  stale local copy of the repo produced a wrong snap-back prediction on
+  2026-12-10 (the stale copy mapped the serial protocol to `kts`/`mach`
+  instead of the `kts-display`/`mach-display` actually deployed and
+  committed). The canonical repo matches the deployed protocol, and the
+  hardware preview behavior was verified correct live (full 10 s preview,
+  no snap-back).
 - **NAV indices are not one-to-one with A320 labels:** `nav[0]` is LS1/ILS,
   `nav[2]` VOR1, `nav[3]` VOR2. The MCP's `nav 1/2` maps to `nav[0]/nav[1]`.
 - **Transponder auto-GROUND** while weight-on-wheels for ON/ALTITUDE.
@@ -836,6 +850,16 @@ Ordered by value and risk:
   configurable patient default (10 s, `FG_TIMEOUT` / `--timeout`) after
   repeated timeouts during CPU contention while patient direct requests
   succeeded.
+- **2026-12-10** — Managed speed engaged and captured live in cruise
+  (220→250 kt, window dashed + dot lit, A/THR and ALT HLD stable). With
+  fpctl connected, a knob-turn preview test showed **no snap-back on the
+  hardware OLED**, disproving the old snap-back prediction. Root cause of
+  the bad prediction: the analysis had used a stale local copy of the
+  fpctl repo; the canonical repo `~/swapdisk/fpctl` (current with upstream
+  `main`, HEAD `c2bb952`) matches the deployed protocol — fields 17/18
+  read `kts-display`/`mach-display`, and the "ALT managed dot" is
+  upstream commit `7b132e8`. Docs now reference `~/swapdisk/fpctl` as the
+  one and only fpctl copy.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
