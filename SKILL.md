@@ -74,7 +74,8 @@ other local copy. Do not confuse it (hardware) with
 - Linux, FlightGear installed at `/usr/bin/fgfs`.
 - Python `3.14.10`; no `uv` available; use `venv` + `pip`.
 - FastMCP `4.2.7`; httpx `0.29.0` in `.venv`.
-- OpenCode `v2.4.4`.
+- OpenCode `v2.4.4`; the current model (GLM-5.3) has **no image input** —
+  the agent cannot see screenshots or photos (verified 2026-12-10).
 - Display `:0` is present; `xvfb-run` is not installed.
 - MCP server `a320-pm` is configured globally in
   `~/.config/opencode/opencode.json` with `FG_HTTP=http://127.0.0.1:5400`
@@ -398,9 +399,17 @@ On the ground the A320 model forces `GROUND` while weight-on-wheels for `ON` or
 
 The A320 Web MCDU demonstrates the pattern:
 
-- Screenshot: `GET /screenshot?canvasindex=18&type=jpg`
+- Screenshot: `GET /screenshot?canvasindex=18&type=jpg` (png also works)
 - Button press: `POST /run.cgi?value=nasal` with
   `{"children":[{"name":"script","value":"mcdu.button(\"A\", 0);"}]}`
+
+**Vision check (2026-12-10):** the screenshot endpoint returns a valid PNG
+(1024x864), but the current model (GLM-5.3) does not support image input —
+the PM cannot *see* the MCDU screen. MCDU automation must instead be
+property/text-based: source-dive `Nasal/MCDU/MCDU.nas` (and `MCDU-lines`
+canvas Nasal) for page-state properties (line texts, title, scratchpad)
+and expose those to the LLM as text. Screenshot reading remains available
+to vision-capable models/clients.
 
 Do not add MCDU tools until the FCU/radio toolset is stable.
 
@@ -882,6 +891,11 @@ Ordered by value and risk:
   extended to three-green with no further tool call**, confirming the
   queued-action mechanism end to end. Proposed follow-up: pause-aware
   settle errors in the write tools.
+- **2026-12-10** — Vision capability check: `GET /screenshot?canvasindex=18`
+  returns a valid PNG of the MCDU canvas, but the model (GLM-5.3) cannot
+  read images — so MCDU automation must be property/text-based, not
+  screenshot-based. Documented in §6.8 and the environment snapshot; the
+  screenshot path stays available for vision-capable models.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
