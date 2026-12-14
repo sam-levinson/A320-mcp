@@ -74,8 +74,11 @@ other local copy. Do not confuse it (hardware) with
 - Linux, FlightGear installed at `/usr/bin/fgfs`.
 - Python `3.14.10`; no `uv` available; use `venv` + `pip`.
 - FastMCP `4.2.7`; httpx `0.29.0` in `.venv`.
-- OpenCode `v2.4.4`; the current model (GLM-5.3) has **no image input** —
-  the agent cannot see screenshots or photos (verified 2026-12-10).
+- OpenCode `v2.4.4`; the dev-session model (GLM-5.3) has **no image
+  input** — the agent cannot see screenshots or photos (verified
+  2026-12-10). Flight-testing of MCP tools runs on
+  `google/gemini-3.8-flash` in a separate session (multimodal, ~2 s
+  response measured 2026-12-11).
 - Display `:0` is present; `xvfb-run` is not installed.
 - MCP server `a320-pm` is configured globally in
   `~/.config/opencode/opencode.json` with `FG_HTTP=http://127.0.0.1:5400`
@@ -158,6 +161,24 @@ curl -s -X POST 'http://127.0.0.1:5400/run.cgi?value=nasal' \
   -H 'Content-Type: application/json' \
   -d '{"children":[{"name":"script","value":"fcu.FCUController.SPDPull();"}]}'
 ```
+
+#### Nav database (`/navdb`)
+
+`GET /navdb?q=...` returns GeoJSON from the nav database (grammar verified
+2026-12-10 from `NavdbUriHandler.cxx`; wrong shapes answer
+`{ 'error': 'bad request' }` 400):
+
+```sh
+# Airport record: name, elevation, runways, and comm frequencies
+curl -gs 'http://127.0.0.1:5400/navdb?q=airport&id=KRDU&i=y'
+
+# Transmitters in range; ILS features carry frequency + localizer-course
+curl -gs 'http://127.0.0.1:5400/navdb?q=findWithinRange&lat=35.88&lon=-78.79&range=30&type=ils&i=y'
+```
+
+Used ad-hoc during the 2026-12-10 approach to pull all of KRDU's tower/
+approach/ground frequencies and its four ILS courses; it is the data
+source for a future `get_airport_info` tool.
 
 ### 5.2 Telnet (`--telnet`)
 
@@ -452,7 +473,53 @@ Verified against `Systems/a320-fcs.xml` (property-rule chain) and
 - The upper ECAM displays `flaps-pos` directly: blank, `1`, `1+F`, `2`, `3`,
   `FULL`.
 
-### 6.10 Gear
+### 6.10 Approach-panel systems
+
+Verified 2026-12-11 for the approach package (from `Nasal/FMGC/FCU.nas`,
+`Nasal/buttons.nas`, `Nasal/property-tree-setup.nas`,
+`Nasal/Systems/brakesystem.nas`, `Nasal/Systems/fuel.nas`):
+
+**FCU buttons** (`FCUController`): LOC/APPR are conditioned toggles. The
+arm branch requires gear AGL >= 400 ft (airborne, per the source) and
+vertical mode != 7; a press with both LOC and G/S armed/engaged disarms
+the approach. `IASMach()`/`TRKFPA()` flip display units, verifiable via
+`input/kts-mach` / `custom/trk-fpa`. **EXPED does not exist** in this
+aircraft (annunciator-only, `TODO` in a320-indicators.xml); **METRIC ALT**
+toggles canvas internals (`canvas_pfd.A320PFD*.MainScreen.showMetricAlt`,
+no property to verify). Neither is offered; fpctl's `js0.xml` binds its
+LOC/APPR buttons to the same `FCUController` calls as the MCP tool.
+
+**Autopilot** (`AP1`/`AP2`/`ATHR`/`FD1`/`FD2`): engagement requires
+`fbw.FBW.apOff == 0` (FBW sanity) and for A/THR no air-data reject
+(`casRejectAll`); pressing while engaged is an active disconnect. Engaged
+truth is `/it-autoflight/output/{ap1,ap2,athr,fd1,fd2}` — not the inputs.
+
+**Baro**: main `/instrumentation/altimeter[0]/{setting-inhg,std,oldqnh}`,
+standby (IESI) `/instrumentation/altimeter[6]/...`. STD toggling lives in
+global `toggleSTD()`/`toggleSTDIESI()` (buttons.nas) with oldqnh
+save/restore; direct QNH writes should clear both `std` flags and keep
+the references in agreement (oldqnh self-heals on the next toggle).
+
+**Courses**: LS1 = `/instrumentation/nav[0]/radials/selected-deg`, VOR1 =
+nav[2], VOR2 = nav[3] — the same nodes rmp.nas and the MCDU RAD NAV page
+use.
+
+**Autobrake** (`systems.Autobrake.arm_autobrake(mode)`, brakesystem.nas):
+0=OFF (always), 1=LO and 2=MED arm **only while airborne**, 3=MAX is the
+ground RTO mode (arms only below 40 kt groundspeed; disarms if the gear
+lever is selected up). Landing activation needs WOW + groundspeed > 72 +
+thrust levers idle + green psi >= 2500. State nodes:
+`/controls/autobrake/{mode,active,decel-rate}`.
+
+**Fuel** (the ECAM's own source, fuel.nas): `/consumables/fuel/tank[0..4]/
+level-lbs` = left outer, left inner, center, right inner, right outer;
+total is the sum. JSBSim tank contents live separately under
+`/fdm/jsbsim/propulsion/tank[N]/contents-lbs` (the JSBSim-name probes
+return nothing — use the consumables paths).
+
+**Parking brake**: `/controls/gear/brake-parking`.
+
+### 6.11 Gear
 
 Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 (gear channels, ~lines 973-1100), and live reads on 2026-12-09:
@@ -493,14 +560,20 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 
 | Tool | Signature | Behavior |
 | --- | --- | --- |
-| `get_state` | `()` | Snapshot of sim, flight, FCU, AP/FMA, radios, warnings. |
+| `get_state` | `()` | Snapshot of sim, flight, situation (fuel, baro, QNH, wind, route distance, parking brake), FCU, AP/FMA, radios, warnings. |
 | `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
 | `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls, verifies HDG mode, writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
 | `tune_radio` | `(kind="com"|"nav", radio, mhz)` | COM1–3 or NAV1–2 active frequency; validates ranges; verifies. |
 | `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
 | `set_flaps` | `(position)` | FLAPS lever detent 0/1/2/3/"FULL"; writes the same value fpctl sends; waits for the derived chain (`flaps-input` -> flip-flop -> `flaps-pos` -> cmds) to settle; reports the resolved config and surface positions; surface travel is async, confirm via `get_state`. |
-| `set_gear` | `(command)` | "up"/"down"; refuses UP while weight-on-wheels (the lever latch, as a PM challenge); calls the aircraft's latched `controls.gearDown`; verifies lever and command; reports legs and transit state; travel is async (~10.5 s retract, ~12 s extend). |
+| `set_gear` | `(command)` | "up"/"down"; refuses UP while weight-on-wheels (the lever latch, as a PM challenge); calls the aircraft's latched `controls.gearDown`; verifies lever and command; reports legs and transit state; travel is async (~11 s to lock up, ~16 s to lock down, per-leg rates in §6.11). |
+| `press_fcu_button` | `(button)` | LOC/APPR/SPD-MACH/HDG-TRK via `FCUController`; before/after state comparison; airborne-required and paused cases raise with the source-verified reasons; unit toggles verify the flip. EXPED/METRIC excluded (§6.10). |
+| `set_autopilot` | `(ap1, ap2, athr, fd1, fd2)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
+| `set_baro` | `(std, inhg, hpa)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. |
+| `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
+| `set_autobrake` | `(mode)` | `systems.Autobrake.arm_autobrake` + mode verification; LO/MED airborne-only, MAX = ground RTO (below 40 kt) — preconditions in the error. |
+| `set_parking_brake` | `(on)` | Write + verify; ON refused while airborne (PM challenge). |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
@@ -515,7 +588,10 @@ preconditions, side effects, and failure modes.
 2. **Use the aircraft's entry points.** Prefer `fcu.FCUController.*`, `rmp.*`,
    `atc.*` over raw property writes. Raw writes bypass mode bookkeeping.
 3. **Verify every write.** `/run.cgi` returning `ok.` does not mean the Nasal
-   succeeded. Read back the property and raise `ToolError` on mismatch.
+   succeeded. Read back the property and raise `ToolError` on mismatch. When
+   the sim is paused, say so explicitly: writes latch and the FCS settles on
+   unpause (the pause trap, verified 2026-12-10 — `_sim_paused()` guards the
+   settle loops).
 4. **Clamp and validate.** Speeds 100–399 kt, Mach 0.10–0.99, altitude
    100–49,000 ft, heading 0–359, COM 118.000–136.975, NAV 108.00–117.95,
    transponder `[0-7]{4}`.
@@ -533,13 +609,16 @@ preconditions, side effects, and failure modes.
   via `FG_TIMEOUT` / `--timeout`; FlightGear only services HTTP in its main
   loop, so a CPU-starved sim answers slowly and the client must be patient.
 - Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`, `FLAP_PATHS`,
-  `GEAR_PATHS` (plus the flap lever/config and gear lever maps in their
-  sections).
+  `GEAR_PATHS`, `SITUATION_PATHS` (plus the flap/gear lever and button-call
+  maps in their sections).
 - Adapter helpers: `_require_fcu`, `_fcu_snapshot`, `_radio_snapshot`,
   `_flap_snapshot`, `_flap_selection_matches`, `_gear_snapshot`,
+  `_situation_snapshot`, `_baro_readback`, `_sim_paused`, `_ap_state_tuple`,
   `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
-  `set_transponder`, `set_flaps`, `set_gear`.
+  `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
+  `set_autopilot`, `set_baro`, `set_course`, `set_autobrake`,
+  `set_parking_brake`.
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -670,6 +749,9 @@ set_heading(degrees=280, mode="selected")
 set_flaps(position=1)
 set_gear(command="up")
 set_gear(command="down")
+set_baro(std=True)
+set_course(unit="ls1", degrees=225)
+set_parking_brake(on=True)
 tune_radio(kind="com", radio=1, mhz=121.8)
 set_transponder(code="4271", mode="ALTITUDE")
 get_state()
@@ -687,7 +769,44 @@ Expected notes:
   gear state is unchanged — and `set_gear("down")` is a benign verify. The
   gear transit itself is tested after liftoff (legs lock down in ~16 s,
   mains being the long pole; lock up in ~10.5 s, nose being the long pole).
+- `set_baro`, `set_course`, and `set_parking_brake` all work parked;
+  `press_fcu_button("APPR"/"LOC")` and `set_autobrake("lo"/"med")` raise
+  with the airborne requirement — their acceptance tests happen in flight
+  (the flash test session per §8.6).
+- `get_state` now reports the situation block (fuel total, baro references,
+  wind, route distance); use it to verify the fuel reading and
+  `distance_remaining_nm` against the sim.
 - A failure should explain which precondition is missing.
+
+### 8.6 Two-session development workflow
+
+Adopted 2026-12-11: development and flight-testing use different models in
+different sessions.
+
+- **Dev session (GLM-5.3, self-hosted).** Heavyweight, slow reasoning
+  turns, **no image input**. Writes the code, docs, settle logic, and mock
+  regression; owns the SKILL.md/README sync and the bench-side smoke
+  checks.
+- **Test session (`google/gemini-3.8-flash`).** A separate *interactive*
+  OpenCode session in `~/swapdisk/A320-mcp`: fast (measured ~2 s from PF
+  command to flap actuation, 2026-12-11) and multimodal. Acts as the
+  flight-test PM while Bob is PF.
+- The `a320-pm` MCP server is configured globally: every session —
+  including the flash test session — connects automatically and receives
+  the same tools and INSTRUCTIONS. Use the model *picker* in a new
+  interactive session, not the `flash` subagent: background subagents are
+  fire-and-forget shaped and wrong for PF <-> PM dialogue.
+- The test model arrives with **zero project history**. The server's
+  INSTRUCTIONS and the tool docstrings are its entire user interface —
+  deliberately: a different brain consuming the docstrings is the real
+  test of tool UX. If flash misuses a tool, harden the docstring; every
+  future client benefits.
+- Findings flow back to the dev session by paste or file; the dev session
+  triages and fixes.
+- The multimodal test PM can also be shown canvas screenshots (MCDU is
+  `canvasindex=18`; PFD/ND are candidates), which offsets the GLM vision
+  blocker for testing. Property/text-based tools remain the universal
+  baseline.
 
 ---
 
@@ -780,7 +899,10 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   Treat "did not settle" plus `sim/freeze/master` true as this signature:
   half-applied state, deferred execution on unpause. (One sample also
   caught freeze/master still true with the FDM already running — the flag
-  can race the actual FDM state around the unpause keystroke.)
+  can race the actual FDM state around the unpause keystroke.) The write
+  tools now detect pauses explicitly via `_sim_paused()` and raise with the
+  queued-action explanation instead of retrying against a frozen state
+  machine (since 2026-12-11).
 - **Use only the canonical fpctl repo, `~/swapdisk/fpctl`.** Analyzing a
   stale local copy of the repo produced a wrong snap-back prediction on
   2026-12-10 (the stale copy mapped the serial protocol to `kts`/`mach`
@@ -809,19 +931,21 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
 
 Ordered by value and risk:
 
-1. `set_vertical_speed` / `set_fpa` (selected VS/FPA), with mode checks and
-   readback.
-2. `press_fcu_button` for LOC, APPR, EXPED, SPD/MACH, HDG/TRK, METRIC ALT.
-3. `set_autopilot` for AP1/AP2/A-THR/FD, verifying **output** engagement.
-4. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
+1. `set_vertical_speed` / `set_fpa` — selected VS/FPA plus the descent-mode
+   gap the 2026-12-10 approach exposed (regaining a glidepath from above
+   needs a flyable descent; the PM currently has no vertical tool).
+2. `get_airport_info` wrapping the `/navdb` handler — frequencies, runways,
+   ILS frequency and course (grammar already verified and documented in
+   §5.1).
+3. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
    event-driven PM callouts without polling.
-5. Checklist tools backed by `A32X-Checklists.xml`.
-6. A small MCDU toolset (keys/scratchpad/screenshot) only after the above is
-   stable.
-7. Human-priority/politeness: detect when the human is turning an FCU knob and
+4. Checklist tools backed by `A32X-Checklists.xml`.
+5. A small MCDU toolset: text/property-based baseline per §6.8; the
+   multimodal test PM may additionally use screenshots (§8.6).
+6. Human-priority/politeness: detect when the human is turning an FCU knob and
    have the PM back off. Use a `/pm/writing` marker plus a property-change
    listener to distinguish MCP writes from external changes.
-8. Optional voice loop (STT/TTS) outside MCP.
+7. Optional voice loop (STT/TTS) outside MCP.
 
 ---
 
@@ -896,6 +1020,30 @@ Ordered by value and risk:
   read images — so MCDU automation must be property/text-based, not
   screenshot-based. Documented in §6.8 and the environment snapshot; the
   screenshot path stays available for vision-capable models.
+
+- **2026-12-11** — Approach package on the `approach-package` branch, built
+  from the requirements the abandoned 2026-12-10 approach exposed. Six new
+  tools (8 → 14): `press_fcu_button` (LOC/APPR/SPD-MACH/HDG-TRK; EXPED is
+  absent from the aircraft and METRIC ALT is unverifiable, so both are
+  excluded — §6.10), `set_autopilot` (verified on engaged `output/*`
+  nodes), `set_baro` (STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`
+  logic; QNH sets main + standby in agreement), `set_course` (LS1/VOR1/VOR2
+  RAD NAV values), `set_autobrake` (LO/MED airborne-only, MAX = ground RTO
+  below 40 kt — preconditions surface in the error), `set_parking_brake`
+  (ON refused while airborne, the PM challenge). `get_state` now reports a
+  situation block: fuel from `/consumables/fuel/tank[0..4]/level-lbs`,
+  barometric references and STD state, QNH, wind, route distance remaining,
+  and the parking brake. Every settle loop is pause-aware via
+  `_sim_paused()`, formalizing the pause-trap lesson. Two-model workflow
+  adopted (§8.6: GLM builds, Gemini-flash tests) and the `/navdb` query
+  grammar documented (§5.1). Remaining top gap: VS/FPA — the one missing
+  tool the first approach attempt made personal.
+- **2026-12-11** — Two-session workflow adopted on the `approach-package`
+  branch: development stays on self-hosted GLM-5.3; flight-testing of the
+  MCP tools moves to `google/gemini-3.8-flash` in a separate interactive
+  session (fast turns, multimodal, zero project history — the honest test
+  of tool docstrings as UI). Documented in §8.6 and the environment
+  snapshot.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

@@ -3,9 +3,11 @@
 
 This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
 over MCP: reading the aircraft state, setting FCU targets, tuning radios,
-setting the transponder, and selecting flaps and gear on the pilot flying's
-command. The human remains pilot flying; there are no tools here for the
-stick, thrust levers, rudder, or brakes.
+setting the transponder, selecting flaps and gear, working the FCU buttons,
+engaging the autopilot, and setting baro references, radio courses, and the
+autobrake — all on the pilot flying's command. The human remains pilot
+flying; there are no tools here for the stick, thrust levers, rudder, or
+brakes.
 
 It talks to FlightGear's built-in HTTP interface (the "Phi" interface):
 
@@ -189,9 +191,12 @@ You are the pilot monitoring (PM) for an Airbus A320 in FlightGear.
 
 The human is pilot flying (PF) and owns the stick, thrust levers, rudder, and
 brakes. Use these tools only for PM duties: reading state, setting FCU
-targets, tuning radios, setting the transponder, and selecting flaps and
-gear when the PF commands a configuration change. Do not change
-configuration unrequested.
+targets, tuning radios, setting the transponder, selecting flaps and gear,
+pressing FCU buttons (APPR, LOC, SPD/MACH, HDG/TRK), engaging or disengaging
+the autopilot and autothrust, setting baro references, radio courses, and the
+autobrake — each on the PF's command. Do not change any of these unrequested.
+If a tool reports the simulation is paused, tell the PF: the command latched
+and will execute when the sim is unpaused.
 
 Before changing anything, call get_state if you do not already know the current
 mode and targets. After every change, read the returned state back and report
@@ -340,6 +345,7 @@ async def _fcu_snapshot() -> dict[str, Any]:
             "lat_engaged": lat_engaged,
             "lat_engaged_label": LAT_MODE_LABELS.get(lat_engaged, str(lat_engaged)),
             "value_shown": bool(custom.get("show-hdg")),
+            "trk_fpa": bool(custom.get("trk-fpa")),
         },
         "altitude_ft": inputs.get("alt"),
         "vertical": {
@@ -387,6 +393,16 @@ def _as_float(value: Any, name: str) -> float:
         raise ToolError(f"{name} is not numeric: {value!r}") from exc
 
 
+async def _sim_paused() -> bool:
+    """True while the FDM is frozen: Nasal runs, but FCS rules are asleep.
+
+    While paused, property writes and /run.cgi commands latch instantly,
+    but JSBSim property rules and the systems loop do not advance — see
+    the pause-trap pitfall in SKILL.md (verified live 2026-12-10).
+    """
+    return bool(await FG.value("/sim/freeze/master"))
+
+
 # ---------------------------------------------------------------------------
 # Read tools
 # ---------------------------------------------------------------------------
@@ -402,22 +418,31 @@ async def get_state() -> dict[str, Any]:
                   attitude, flaps (lever, resolved configuration, surfaces),
                   gear (lever, command, leg positions), master
                   warning/caution
+      situation -- fuel (per tank and total), barometric references and STD
+                  state, QNH, wind, route distance remaining, parking brake
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
       radios   -- COM1/2/3, NAV1/2, transponder code and mode
     """
-    sim, flight, fcu, radios, flaps, gear = await asyncio.gather(
+    sim, flight, fcu, radios, flaps, gear, situation = await asyncio.gather(
         FG.get_many(SIM_PATHS),
         FG.get_many(FLIGHT_PATHS),
         _fcu_snapshot(),
         _radio_snapshot(),
         _flap_snapshot(),
         _gear_snapshot(),
+        _situation_snapshot(),
     )
     flight["flaps"] = flaps
     flight["gear"] = gear
-    return {"sim": sim, "flight": flight, "fcu": fcu, "radios": radios}
+    return {
+        "sim": sim,
+        "flight": flight,
+        "situation": situation,
+        "fcu": fcu,
+        "radios": radios,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -790,20 +815,31 @@ async def set_flaps(
 
     await FG.set("/controls/flight/flaps", FLAP_LEVER_VALUE[position])
 
-    snap: dict[str, Any] | None = None
-    for _ in range(20):
-        snap = await _flap_snapshot()
-        if _flap_selection_matches(position, snap):
-            break
-        await asyncio.sleep(0.1)
-    else:
-        raise ToolError(
-            "flaps selection did not settle "
-            f"(lever={snap.get('lever')!r}, config={snap.get('config')!r}, "
-            f"flap_cmd={snap.get('flap_cmd_deg')!r}, "
-            f"slat_cmd={snap.get('slat_cmd_deg')!r}). "
-            "Is the A320-family aircraft loaded and its FCS rules running?"
-        )
+    snap: dict[str, Any] = await _flap_snapshot()
+    if not _flap_selection_matches(position, snap):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the FLAPS lever selection latched, "
+                "but the FCS rules are frozen, so the resolved configuration "
+                "has not settled. It will complete when the sim is unpaused. "
+                f"Current state: lever={snap.get('lever')!r}, "
+                f"config={snap.get('config')!r}, "
+                f"flap_cmd={snap.get('flap_cmd_deg')!r}, "
+                f"slat_cmd={snap.get('slat_cmd_deg')!r}."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _flap_snapshot()
+            if _flap_selection_matches(position, snap):
+                break
+        else:
+            raise ToolError(
+                "flaps selection did not settle "
+                f"(lever={snap.get('lever')!r}, config={snap.get('config')!r}, "
+                f"flap_cmd={snap.get('flap_cmd_deg')!r}, "
+                f"slat_cmd={snap.get('slat_cmd_deg')!r}). "
+                "Is the A320-family aircraft loaded and its FCS rules running?"
+            )
     return {"flaps": snap}
 
 
@@ -904,26 +940,499 @@ async def set_gear(command: Literal["up", "down"]) -> dict[str, Any]:
         "controls.gearDown(-1);" if command == "up" else "controls.gearDown(1);"
     )
 
-    snap = None
-    for _ in range(20):
-        snap = await _gear_snapshot()
+    def _gear_selection_ok(snap: dict[str, Any]) -> bool:
         ok_command = snap["command"] == command
         ok_lever = (
             snap["lever_cockpit"] == 0
             if command == "up"
             else snap["lever_cockpit"] in (2, 3)
         )
-        if ok_command and ok_lever:
-            break
-        await asyncio.sleep(0.1)
-    else:
-        raise ToolError(
-            "gear selection did not settle "
-            f"(lever={snap.get('lever_cockpit')!r}, "
-            f"command={snap.get('command')!r}). "
-            "Is the A320-family aircraft loaded and its FCS rules running?"
-        )
+        return bool(ok_command and ok_lever)
+
+    snap = await _gear_snapshot()
+    if not _gear_selection_ok(snap):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the gear lever latched to the "
+                "requested position, but the FCS rule that derives the "
+                "operational gear command is frozen. The gear will move "
+                "when the sim is unpaused — treat this as a queued action. "
+                f"Current state: lever={snap.get('lever_label')!r}, "
+                f"command={snap.get('command')!r}, "
+                f"legs={snap.get('legs')!r}."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _gear_snapshot()
+            if _gear_selection_ok(snap):
+                break
+        else:
+            raise ToolError(
+                "gear selection did not settle "
+                f"(lever={snap.get('lever_cockpit')!r}, "
+                f"command={snap.get('command')!r}). "
+                "Is the A320-family aircraft loaded and its FCS rules running?"
+            )
     return {"gear": snap}
+
+
+# ---------------------------------------------------------------------------
+# Approach panel: FCU buttons, autopilot, baro, courses, autobrake
+# ---------------------------------------------------------------------------
+
+
+FCU_BUTTON_CALL = {
+    "LOC": "fcu.FCUController.LOCButton();",
+    "APPR": "fcu.FCUController.APPRButton();",
+    "SPD/MACH": "fcu.FCUController.IASMach();",
+    "HDG/TRK": "fcu.FCUController.TRKFPA();",
+}
+
+
+def _ap_state_tuple(fcu: dict[str, Any]) -> tuple:
+    """The relevant state for LOC/APPR presses (outputs and FMA texts)."""
+    ap = fcu["autopilot"]
+    return (
+        ap.get("loc_armed"),
+        ap.get("gs_armed"),
+        fcu["heading"].get("lat_engaged"),
+        fcu["vertical"].get("vert_engaged"),
+        fcu["fma"].get("lat"),
+        fcu["fma"].get("vert"),
+    )
+
+
+@mcp.tool
+async def press_fcu_button(
+    button: Literal["LOC", "APPR", "SPD/MACH", "HDG/TRK"],
+) -> dict[str, Any]:
+    """Press an FCU toggle button (PM action on the PF's command).
+
+    Args:
+        button: "APPR" arms the approach (LOC + G/S); presses disarm when
+            already armed/engaged. "LOC" engages or disarms the localizer.
+            "SPD/MACH" toggles the speed display units. "HDG/TRK" toggles
+            the heading/track display mode.
+
+    LOC and APPR only act while airborne (gear AGL >= 400 ft, per the
+    FCUController source) and not in takeoff/go-around vertical mode;
+    presses at other times are silent no-ops and this tool raises with
+    that explanation. EXPED is not implemented in this aircraft and
+    METRIC ALT toggles canvas internals without verifiable properties,
+    so neither is offered. Uses the same FCUController entry points as
+    the 3D cockpit and the fpctl hardware.
+    """
+    if button not in FCU_BUTTON_CALL:
+        raise ToolError('button must be "LOC", "APPR", "SPD/MACH", or "HDG/TRK"')
+
+    before = await _fcu_snapshot()
+    await FG.nasal(FCU_BUTTON_CALL[button])
+
+    if button in ("SPD/MACH", "HDG/TRK"):
+        # Direct Input/custom property writes: settle instantly, even paused.
+        want_unit = not before["speed"]["unit"] == "mach"
+        want_trk = not before["heading"]["trk_fpa"]
+        snap = await _fcu_snapshot()
+        flipped = (
+            (snap["speed"]["unit"] == ("mach" if want_unit else "kts"))
+            if button == "SPD/MACH"
+            else (snap["heading"]["trk_fpa"] == want_trk)
+        )
+        if not flipped:
+            raise ToolError(
+                f"{button} press did not take (unit="
+                f"{snap['speed']['unit']!r}, trk_fpa="
+                f"{snap['heading']['trk_fpa']!r}). Is the FCU powered?"
+            )
+        return {"fcu": snap}
+
+    snap = before
+    if _ap_state_tuple(snap) == _ap_state_tuple(before):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the button press latched in the FCU "
+                "inputs, but the armed/engaged outputs only settle when the "
+                "sim is unpaused. Expect the arm/engagement to appear then."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _fcu_snapshot()
+            if _ap_state_tuple(snap) != _ap_state_tuple(before):
+                break
+        else:
+            raise ToolError(
+                f"{button} press did not change the engagement state "
+                f"(loc_armed={snap['autopilot'].get('loc_armed')!r}, "
+                f"gs_armed={snap['autopilot'].get('gs_armed')!r}, "
+                f"lat_engaged={snap['heading'].get('lat_engaged')!r}). "
+                "LOC/APPR only act while airborne (gear AGL >= 400 ft) and "
+                "outside takeoff/go-around vertical mode; also check the "
+                "disarm branches — a second APPR press disarms an armed "
+                "approach."
+            )
+    return {"fcu": snap, "pressed": button}
+
+
+AP_OUTPUT_KEY = {
+    "ap1": "ap1",
+    "ap2": "ap2",
+    "athr": "athr",
+    "fd1": "fd1",
+    "fd2": "fd2",
+}
+
+AP_BUTTON_CALL = {
+    "ap1": "fcu.FCUController.AP1();",
+    "ap2": "fcu.FCUController.AP2();",
+    "athr": "fcu.FCUController.ATHR();",
+    "fd1": "fcu.FCUController.FD1();",
+    "fd2": "fcu.FCUController.FD2();",
+}
+
+
+@mcp.tool
+async def set_autopilot(
+    ap1: bool | None = None,
+    ap2: bool | None = None,
+    athr: bool | None = None,
+    fd1: bool | None = None,
+    fd2: bool | None = None,
+) -> dict[str, Any]:
+    """Engage or disengage AP1, AP2, A/THR, and the flight directors.
+
+    Args:
+        ap1/ap2: engage (True) or disengage (False) each autopilot.
+        athr: engage or disengage autothrust.
+        fd1/fd2: switch each flight director on (True) or off (False).
+
+    Provide at least one; omitted arguments are left untouched. Each call
+    goes through the FCUController toggles, so engagement obeys the
+    aircraft's preconditions (AP engage needs the FBW sanity check;
+    A/THR needs no air-data reject) and disengaging an engaged system is
+    an active disconnect. Verification is on the *engaged output* nodes —
+    the FMA truth, not the switch positions.
+    """
+    requested = {"ap1": ap1, "ap2": ap2, "athr": athr, "fd1": fd1, "fd2": fd2}
+    pending = {k: v for k, v in requested.items() if v is not None}
+    if not pending:
+        raise ToolError("provide at least one of ap1=, ap2=, athr=, fd1=, fd2=")
+
+    snap = await _fcu_snapshot()
+    for key, want in pending.items():
+        if bool(snap["autopilot"].get(AP_OUTPUT_KEY[key])) == bool(want):
+            continue  # already in the requested state; skip the toggle
+        await FG.nasal(AP_BUTTON_CALL[key])
+
+    snap = await _fcu_snapshot()
+
+    def _remaining(snap: dict[str, Any]) -> list[str]:
+        return [
+            k
+            for k, want in pending.items()
+            if bool(snap["autopilot"].get(AP_OUTPUT_KEY[k])) != bool(want)
+        ]
+
+    if _remaining(snap):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the engagement inputs were set, but "
+                "the FMGC output state only settles when the sim is "
+                f"unpaused. Still pending: {_remaining(snap)}."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _fcu_snapshot()
+            if not _remaining(snap):
+                break
+        else:
+            remaining = _remaining(snap)
+            raise ToolError(
+                f"autopilot output did not match the request: {remaining} "
+                f"(ap1={snap['autopilot'].get('ap1')!r}, "
+                f"ap2={snap['autopilot'].get('ap2')!r}, "
+                f"athr={snap['autopilot'].get('athr')!r}, "
+                f"fd1={snap['autopilot'].get('fd1')!r}, "
+                f"fd2={snap['autopilot'].get('fd2')!r}). "
+                "AP engagement requires the FBW sanity check (not in a "
+                "reject state) and an operating FCU; A/THR additionally "
+                "requires no air-data reject."
+            )
+    return {"fcu": snap}
+
+
+BARO_MAIN = "/instrumentation/altimeter[0]"
+BARO_IESI = "/instrumentation/altimeter[6]"
+
+
+@mcp.tool
+async def set_baro(
+    std: bool = False,
+    inhg: float | None = None,
+    hpa: float | None = None,
+) -> dict[str, Any]:
+    """Set the barometric references (PM action on the PF's command).
+
+    Args:
+        std: True selects STD (29.92 inHg) — the transition-altitude
+            call — using the aircraft's own toggleSTD logic on both the
+            main and standby (IESI) references.
+        inhg: QNH in inches of mercury (27.5-31.5), e.g. 29.91.
+        hpa: QNH in hectopascals (930-1067), converted to inHg.
+
+    Provide either std=True or exactly one of inhg=/hpa=. The main and
+            standby baros are set in agreement, and both STD flags are
+            cleared for QNH settings.
+
+    Baro state is always visible in get_state (situation.baro).
+    """
+    if std and (inhg is not None or hpa is not None):
+        raise ToolError("provide either std=True or a QNH value, not both")
+
+    if not std:
+        if (inhg is None) == (hpa is None):
+            raise ToolError("provide exactly one of inhg= or hpa=")
+        target = (
+            float(inhg) if inhg is not None else float(hpa) / 33.8639
+        )
+        _check_range("baro setting", target, 27.5, 31.5)
+        target = round(target, 4)
+
+        await FG.set(f"{BARO_MAIN}/setting-inhg", target)
+        await FG.set(f"{BARO_IESI}/setting-inhg", target)
+        await FG.set(f"{BARO_MAIN}/std", False)
+        await FG.set(f"{BARO_IESI}/std", False)
+
+        main = _as_float(await FG.value(f"{BARO_MAIN}/setting-inhg"), "baro")
+        iesi = _as_float(
+            await FG.value(f"{BARO_IESI}/setting-inhg"), "standby baro"
+        )
+        if abs(main - target) > 0.005 or abs(iesi - target) > 0.005:
+            raise ToolError(
+                f"baro setting did not take: main={main!r}, "
+                f"standby={iesi!r} (wanted {target})"
+            )
+        return await _baro_readback()
+
+    # std=True: use the aircraft's toggle so its STD save/restore stays
+    # coherent. Only toggle each reference that is not already on STD.
+    read = await FG.get_many(
+        {
+            "main_std": f"{BARO_MAIN}/std",
+            "iesi_std": f"{BARO_IESI}/std",
+        }
+    )
+    calls = []
+    if not read["main_std"]:
+        calls.append("toggleSTD();")
+    if not read["iesi_std"]:
+        calls.append("toggleSTDIESI();")
+    if calls:
+        await FG.nasal(" ".join(calls))
+
+    read = await FG.get_many(
+        {
+            "main_std": f"{BARO_MAIN}/std",
+            "iesi_std": f"{BARO_IESI}/std",
+            "main": f"{BARO_MAIN}/setting-inhg",
+            "iesi": f"{BARO_IESI}/setting-inhg",
+        }
+    )
+    if not read["main_std"] or not read["iesi_std"]:
+        raise ToolError(
+            f"baro STD did not take (main_std={read['main_std']!r}, "
+            f"iesi_std={read['iesi_std']!r}). Is the FCU/EFIS powered?"
+        )
+    return await _baro_readback()
+
+
+async def _baro_readback() -> dict[str, Any]:
+    read = await FG.get_many(
+        {
+            "main": f"{BARO_MAIN}/setting-inhg",
+            "main_std": f"{BARO_MAIN}/std",
+            "iesi": f"{BARO_IESI}/setting-inhg",
+            "iesi_std": f"{BARO_IESI}/std",
+        }
+    )
+    return {
+        "baro": {
+            "inHg": _as_float(read["main"], "baro"),
+            "std": bool(read["main_std"]),
+            "iesi_inHg": _as_float(read["iesi"], "standby baro"),
+            "iesi_std": bool(read["iesi_std"]),
+        }
+    }
+
+
+COURSE_UNIT = {
+    "ls1": (0, "LS1 (ILS)"),
+    "vor1": (2, "VOR1"),
+    "vor2": (3, "VOR2"),
+}
+
+
+@mcp.tool
+async def set_course(
+    unit: Literal["ls1", "vor1", "vor2"],
+    degrees: float,
+) -> dict[str, Any]:
+    """Set the selected course for the LS/VOR receivers (RAD NAV values).
+
+    Args:
+        unit: "ls1" (the ILS receiver), "vor1", or "vor2".
+        degrees: Course in degrees (0-359).
+
+    Normally entered on the MCDU RAD NAV page; this writes the same
+    properties the MCDU/RMP use and verifies the readback. The tower
+    frequency still comes from the PF's plates or the navdb.
+    """
+    if unit not in COURSE_UNIT:
+        raise ToolError('unit must be "ls1", "vor1", or "vor2"')
+    index = COURSE_UNIT[unit][0]
+    target = round(float(degrees)) % 360
+    path = f"/instrumentation/nav[{index}]/radials/selected-deg"
+
+    await FG.set(path, target)
+    actual = _as_float(await FG.value(path), f"{unit} course")
+    if abs(actual - target) > 0.5:
+        raise ToolError(
+            f"{unit} course did not take: wanted {target}, got {actual}"
+        )
+
+    courses = await FG.get_many(
+        {
+            "ls1": "/instrumentation/nav[0]/radials/selected-deg",
+            "vor1": "/instrumentation/nav[2]/radials/selected-deg",
+            "vor2": "/instrumentation/nav[3]/radials/selected-deg",
+        }
+    )
+    return {"courses": courses}
+
+
+AUTOBRAKE_MODE = {"off": 0, "lo": 1, "med": 2, "max": 3}
+AUTOBRAKE_LABELS = {0: "OFF", 1: "LO", 2: "MED", 3: "MAX (RTO)"}
+
+
+@mcp.tool
+async def set_autobrake(mode: Literal["off", "lo", "med", "max"]) -> dict[str, Any]:
+    """Arm or disarm the autobrake (PM action on the PF's call).
+
+    Args:
+        mode: "off", "lo", "med", or "max".
+
+    Preconditions verified from the aircraft's brakesystem code: LO and
+    MED arm only while airborne — the usual case on approach, called as
+    "autobrake medium" before landing. MAX is the RTO mode: it arms only
+    on the ground below 40 kt. Arming is verified on
+    /controls/autobrake/mode; a request the aircraft silently ignores
+    raises with these reasons rather than pretending.
+    """
+    index = AUTOBRAKE_MODE[mode]
+    await FG.nasal(f"systems.Autobrake.arm_autobrake({index});")
+
+    read = await FG.get_many(
+        {
+            "mode": "/controls/autobrake/mode",
+            "active": "/controls/autobrake/active",
+            "decel": "/controls/autobrake/decel-rate",
+        }
+    )
+    mode_now = read["mode"]
+
+    if mode_now != index:
+        diag = await FG.get_many(
+            {
+                "wow": "/fdm/jsbsim/position/wow",
+                "groundspeed": "/velocities/groundspeed-kt",
+            }
+        )
+        raise ToolError(
+            f"autobrake {mode} did not arm (mode is {AUTOBRAKE_LABELS.get(mode_now, mode_now)}). "
+            "From the brakesystem source: LO and MED require airborne; MAX "
+            "requires weight-on-wheels below 40 kt. Present state: "
+            f"weight-on-wheels={diag['wow']!r}, groundspeed={diag['groundspeed']!r}."
+        )
+    return {
+        "autobrake": {
+            "mode": AUTOBRAKE_LABELS[index],
+            "active": bool(read["active"]),
+            "deceleration": read["decel"],
+        }
+    }
+
+
+@mcp.tool
+async def set_parking_brake(on: bool) -> dict[str, Any]:
+    """Set or release the parking brake (PM action on the PF's command).
+
+    Args:
+        on: True sets the parking brake; False releases it.
+
+    Setting the parking brake ON is refused while airborne — that is the
+    PM's challenge exactly as with gear-up on the ground. Releasing is
+    always allowed.
+    """
+    if on:
+        if not await FG.value("/fdm/jsbsim/position/wow"):
+            raise ToolError(
+                "Unable parking brake ON while airborne — the PM's "
+                "challenge. The parking brake is a ground item; ask again "
+                "after the landing rollout."
+            )
+    await FG.set("/controls/gear/brake-parking", bool(on))
+    actual = await FG.value("/controls/gear/brake-parking")
+    if bool(actual) != bool(on):
+        raise ToolError(
+            f"parking brake did not take: wanted {on}, got {actual!r}"
+        )
+    return {"parking_brake": bool(actual)}
+
+
+SITUATION_PATHS = {
+    "fuel_left_outer": "/consumables/fuel/tank[0]/level-lbs",
+    "fuel_left_inner": "/consumables/fuel/tank[1]/level-lbs",
+    "fuel_center": "/consumables/fuel/tank[2]/level-lbs",
+    "fuel_right_inner": "/consumables/fuel/tank[3]/level-lbs",
+    "fuel_right_outer": "/consumables/fuel/tank[4]/level-lbs",
+    "baro_inhg": "/instrumentation/altimeter[0]/setting-inhg",
+    "baro_std": "/instrumentation/altimeter[0]/std",
+    "baro_iesi_inhg": "/instrumentation/altimeter[6]/setting-inhg",
+    "baro_iesi_std": "/instrumentation/altimeter[6]/std",
+    "qnh_sea_level_inhg": "/environment/pressure-sea-level-inhg",
+    "wind_from_deg": "/environment/wind-from-heading-deg",
+    "wind_speed_kt": "/environment/wind-speed-kt",
+    "distance_remaining_nm": "/autopilot/route-manager/distance-remaining-nm",
+    "parking_brake": "/controls/gear/brake-parking",
+}
+
+
+async def _situation_snapshot() -> dict[str, Any]:
+    """Fuel, baros, weather, and route distance — the approach briefing."""
+    raw = await FG.get_many(SITUATION_PATHS)
+    tanks = [
+        raw["fuel_left_outer"],
+        raw["fuel_left_inner"],
+        raw["fuel_center"],
+        raw["fuel_right_inner"],
+        raw["fuel_right_outer"],
+    ]
+    known = [t for t in tanks if t is not None]
+    return {
+        "fuel": {
+            "tanks_lbs": tanks,
+            "total_lbs": sum(known) if known else None,
+        },
+        "baro": {
+            "inHg": raw["baro_inhg"],
+            "std": bool(raw["baro_std"]),
+            "iesi_inHg": raw["baro_iesi_inhg"],
+            "iesi_std": bool(raw["baro_iesi_std"]),
+        },
+        "qnh_sea_level_inhg": raw["qnh_sea_level_inhg"],
+        "wind": {"from_deg": raw["wind_from_deg"], "speed_kt": raw["wind_speed_kt"]},
+        "route": {"distance_remaining_nm": raw["distance_remaining_nm"]},
+        "parking_brake": bool(raw["parking_brake"]),
+    }
 
 
 # ---------------------------------------------------------------------------

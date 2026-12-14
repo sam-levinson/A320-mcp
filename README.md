@@ -32,11 +32,18 @@ Implemented for the first ground test:
 | `set_transponder` | Squawk code and/or mode |
 | `set_flaps` | FLAPS lever detent (0, 1, 2, 3, FULL); the aircraft resolves 1 vs 1+F |
 | `set_gear` | Gear lever UP/DOWN; refuses UP while weight-on-wheels, like the real lever latch |
+| `press_fcu_button` | LOC, APPR, SPD/MACH, HDG/TRK — FCU toggles with no-op detection |
+| `set_autopilot` | AP1/AP2, A/THR, FD1/FD2 — verified on the engaged output state |
+| `set_baro` | QNH (inHg or hPa) or STD; main and standby in agreement |
+| `set_course` | LS1 / VOR1 / VOR2 selected course (the RAD NAV values) |
+| `set_autobrake` | OFF/LO/MED/MAX with the aircraft's arming preconditions enforced |
+| `set_parking_brake` | Set or release; ON refused while airborne |
 
 Deliberately not implemented: the stick, thrust levers, rudder, and brakes —
 per Airbus CRM the thrust levers permanently belong to the PF. Also not yet:
-vertical speed/FPA, AP/FD/A-THR pushbuttons, LOC/APPR arming, MCDU entry,
-and checklists.
+vertical speed/FPA and selected-descent tools, MCDU entry, and checklists.
+EXPED (not implemented by the aircraft) and METRIC ALT (canvas-only,
+unverifiable) are excluded from the FCU-button tool.
 
 ## Install
 
@@ -137,6 +144,9 @@ set_heading(degrees=280, mode="selected")   # needs AP or FD engaged
 set_flaps(position=1)                       # parked: ECAM shows 1+F
 set_gear(command="up")                      # refused: lever latches on ground
 set_gear(command="down")                    # already down: benign verify
+set_baro(std=True)                          # both baro refs to STD
+set_course(unit="ls1", degrees=225)         # RAD NAV course
+set_parking_brake(on=True)                  # then on=False to release
 tune_radio(kind="com", radio=1, mhz=121.8)
 set_transponder(code="4271", mode="ALTITUDE")
 get_state()
@@ -155,6 +165,10 @@ Notes:
   transit itself is tested after liftoff: the legs lock down in about 16 s
   (mains; nose about 12 s) and lock up in about 10.5 s (nose; mains about
   9 s).
+- `press_fcu_button("APPR")` and `("LOC")` raise on the ground — they act
+  only while airborne (gear AGL ≥ 400 ft, per the FCUController source);
+  test them in flight. `set_autobrake("lo"/"med")` is likewise
+  airborne-only; `"max"` is the ground RTO mode (below 40 kt).
 - Managed speed needs a cruise speed and cost index in the FMGC. On a cold
   aircraft, use `mode="selected"`.
 - Managed heading needs an active flight plan with a valid TO waypoint, plus
@@ -177,6 +191,9 @@ Notes:
 | `transponder code did not take` | ATC panel not initialized, or wrong aircraft |
 | `flaps selection did not settle` | A320-family FCS rules not running, or another writer moved the lever |
 | `Unable gear up: weight-on-wheels` | Working as designed — the gear lever latches on the ground; test transit airborne |
+| `LOC/APPR press did not change the engagement state` | LOC and APPR act only while airborne (gear AGL ≥ 400 ft); a second APPR press disarms an armed approach |
+| `autobrake ... did not arm` | LO/MED require airborne; MAX (RTO) requires weight-on-wheels below 40 kt |
+| `still pending` from `set_autopilot` while paused` | Expected while frozen — engagement settles on unpause |
 
 ## Security
 
