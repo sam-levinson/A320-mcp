@@ -91,7 +91,11 @@ async def test_get_state_shape(mock):
     assert s["fcu"]["heading"]["lat_engaged_label"] == "OFF"
     assert s["fcu"]["vertical"]["vert_engaged_label"] == "OFF"
     assert s["radios"]["com1_mhz"] == 118.5
+    assert s["radios"]["ls1_course"] == 90.0
+    assert s["radios"]["vor1_course"] == 90.0
     assert s["radios"]["transponder_mode"] == "STANDBY"
+    assert s["situation"]["autobrake"]["mode"] == "OFF"
+    assert s["situation"]["autobrake"]["active"] is False
 
 
 async def test_get_state_reports_paused(mock):

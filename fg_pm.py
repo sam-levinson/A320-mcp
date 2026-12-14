@@ -261,6 +261,9 @@ RADIO_PATHS = {
     "com3_mhz": "/instrumentation/comm[2]/frequencies/selected-mhz",
     "nav1_mhz": "/instrumentation/nav[0]/frequencies/selected-mhz",
     "nav2_mhz": "/instrumentation/nav[1]/frequencies/selected-mhz",
+    "ls1_course": "/instrumentation/nav[0]/radials/selected-deg",
+    "vor1_course": "/instrumentation/nav[2]/radials/selected-deg",
+    "vor2_course": "/instrumentation/nav[3]/radials/selected-deg",
     "transponder_code": "/systems/atc/transponder-code",
     "transponder_id_code": "/instrumentation/transponder/id-code",
     "transponder_mode": "/sim/gui/dialogs/radios/transponder-mode",
@@ -441,11 +444,13 @@ async def get_state() -> dict[str, Any]:
       situation -- fuel (per tank and total), barometric references in
                   inHg and hPa with the per-side EFIS display unit, QNH
                   (both units), wind, route distance remaining, parking
-                  brake, speedbrake lever and ARM state
+                  brake, autobrake mode/active/deceleration, speedbrake
+                  lever and ARM state
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
-      radios   -- COM1/2/3, NAV1/2, transponder code and mode
+      radios   -- COM1/2/3, NAV1/2 frequencies, LS1/VOR1/VOR2 courses,
+                  transponder code and mode
     """
     sim, flight, fcu, radios, flaps, gear, situation = await asyncio.gather(
         FG.get_many(SIM_PATHS),
@@ -1673,6 +1678,9 @@ SITUATION_PATHS = {
     "wind_speed_kt": "/environment/wind-speed-kt",
     "distance_remaining_nm": "/autopilot/route-manager/distance-remaining-nm",
     "parking_brake": "/controls/gear/brake-parking",
+    "autobrake_mode": "/controls/autobrake/mode",
+    "autobrake_active": "/controls/autobrake/active",
+    "autobrake_decel": "/controls/autobrake/decel-rate",
     "speedbrake_lever": "/controls/flight/speedbrake",
     "speedbrake_armed": "/controls/flight/speedbrake-arm",
     "speedbrake_lever_input": "/fdm/jsbsim/spoilers/lever-input",
@@ -1716,6 +1724,13 @@ async def _situation_snapshot() -> dict[str, Any]:
         "wind": {"from_deg": raw["wind_from_deg"], "speed_kt": raw["wind_speed_kt"]},
         "route": {"distance_remaining_nm": raw["distance_remaining_nm"]},
         "parking_brake": bool(raw["parking_brake"]),
+        "autobrake": {
+            "mode": AUTOBRAKE_LABELS.get(
+                raw["autobrake_mode"], raw["autobrake_mode"]
+            ),
+            "active": bool(raw["autobrake_active"]),
+            "deceleration": raw["autobrake_decel"],
+        },
         "speedbrake": {
             "lever": raw["speedbrake_lever"],
             "armed": bool(raw["speedbrake_armed"]),

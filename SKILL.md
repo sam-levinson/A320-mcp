@@ -624,7 +624,7 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 
 | Tool | Signature | Behavior |
 | --- | --- | --- |
-| `get_state` | `()` | Snapshot of sim, flight, situation (fuel, baro, QNH, wind, route distance, parking brake), FCU, AP/FMA, radios, warnings. |
+| `get_state` | `()` | Snapshot of sim, flight, situation (fuel, baro, QNH, wind, route distance, parking brake, autobrake, speedbrake), FCU, AP/FMA, radios (frequencies, courses, transponder), warnings. Every setting tool's state is visible here. |
 | `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
 | `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls, verifies HDG mode, writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
@@ -1163,6 +1163,12 @@ Ordered by value and risk:
   control, making this the only hands-free path — and "speedbrake
   armed" is a landing-checklist item the PM owns. Mock models the full
   spoiler switch chain; suite now 69 tests.
+- **2026-12-14** — Coverage audit (Bob's catch): `set_autobrake` and
+  `set_course` were the only setting tools whose state `get_state` did
+  not report. Fixed: the radios block now carries LS1/VOR1/VOR2 selected
+  courses alongside the frequencies, and the situation block reports
+  autobrake mode/active/deceleration. Every one of the 16 setting tools
+  now has its state visible in `get_state`.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

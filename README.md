@@ -24,7 +24,7 @@ Implemented for the first ground test:
 
 | Tool | Purpose |
 | --- | --- |
-| `get_state` | Flight, FCU, AP/FMA, radio, transponder, and warning snapshot |
+| `get_state` | Flight, FCU, AP/FMA, radios (freqs + courses), transponder, situation (fuel, baro, wind, brakes), and warnings — every setting tool's state visible |
 | `set_speed` | Selected speed (kt or Mach), or managed speed |
 | `set_heading` | Selected heading, or managed heading / NAV |
 | `set_altitude` | Selected altitude window |
