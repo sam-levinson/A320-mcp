@@ -179,6 +179,28 @@ Notes:
   preview. These tools use the FCU controller entry points, so that behavior is
   preserved.
 
+## Tests
+
+A complete offline suite lives in `tests/`:
+
+```sh
+.venv/bin/python tests/test_fg_pm.py
+```
+
+`tests/mock_fg.py` is a mock FlightGear — a property store, the
+FCS-derived chains (with real pause semantics), and the Nasal entry points
+the tools call, including the gear lever latch, the 1+F flip-flop, the
+APPR/LOC arm/disarm branches, the autopilot FBW gate, and the autobrake
+arming preconditions. `tests/test_fg_pm.py` exercises all 14 tools: happy
+paths, every guard and precondition error, and the pause-aware
+queued-action behaviors. No simulator, no MCP client, exits non-zero on
+any failure.
+
+**Policy: the suite is part of every change.** When you add a tool,
+improve one, or fix a bug — especially a bug found live in the simulator
+— extend or update the tests in the same change. A tool change that lands
+without its mock test is incomplete.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |

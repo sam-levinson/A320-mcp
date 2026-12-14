@@ -57,7 +57,7 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 
 | Path | Role | Current state (2026-12-10) |
 | --- | --- | --- |
-| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | HEAD `51cef61`; eight tools including flaps and gear; patient HTTP timeout (`FG_TIMEOUT`) |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 14 tools including the approach package; situation block; permanent `tests/` suite |
 | `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
 | `~/swapdisk/fpctl` | Bob's ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `c2bb952`, clean, current with upstream `main`; `fgfs/Protocol/fpctl.xml` matches the deployed file (fields 17/18 = `kts-display`/`mach-display`, field 21 = ALT managed dot) |
 
@@ -627,6 +627,9 @@ preconditions, side effects, and failure modes.
   `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
   `set_autopilot`, `set_baro`, `set_course`, `set_autobrake`,
   `set_parking_brake`.
+- Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation and pause
+  semantics) and `tests/test_fg_pm.py` (53 tests, plain asyncio runner —
+  see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -820,27 +823,36 @@ different sessions.
 
 ## 9. Testing
 
-### 9.1 Mock test (development)
+### 9.1 Mock test suite (permanent, `tests/`)
 
-A mock FlightGear HTTP server was used to validate the full tool flow without
-starting the simulator. It served `/json` and `/run.cgi`, modeled the relevant
-FCU properties, and simulated `SPDPush`, `SPDPull`, `IASMach`, `HDGPush`,
-`HDGPull`, `fastSetCode`, and `modeSwitch`.
+The offline suite is the primary regression harness — run it before and
+after every change:
 
-It verified:
+```sh
+.venv/bin/python tests/test_fg_pm.py
+```
 
-- `get_state` shape and managed/selected reporting.
-- Selected speed, Mach switching, managed speed.
-- Selected heading and mode transition.
-- Altitude rounding.
-- COM tuning.
-- Transponder code/mode.
-- Validation errors for managed-with-target, out-of-range speed/COM, and bad
-  squawk.
+- `tests/mock_fg.py` — a mock FlightGear: a raw property store,
+  FCS-derived chains that freeze under pause (the pause-trap semantics),
+  and a Nasal interpreter for every command `fg_pm.py` emits: the gear
+  lever latch (`controls.gearDown`), the flap 1+F flip-flop edges, the
+  APPR/LOC arm/disarm branches, the autopilot FBW gate, the autobrake
+  preconditions, `toggleSTD`/`toggleSTDIESI`, and the transponder panel.
+  Mock precondition knobs (`/mock/wp-valid`, `/mock/crz-set`,
+  `/mock/cost-index-set`, `/mock/fbw-ok`) let tests exercise failure
+  paths.
+- `tests/test_fg_pm.py` — 53 tests over all 14 tools: happy paths, every
+  guard and precondition error, the pause-aware queued-action behaviors,
+  the situation block (fuel total, baro in both units, EFIS unit labels),
+  and the unreachable-FlightGear error. Plain asyncio runner; stdlib mock;
+  no new dependencies; exits non-zero on failure.
 
-The mock script lived at `/tmp/opencode/test_fg_pm_mock.py` during development
-and is not in the repo. If tests become permanent, move it to `tests/` and add a
-runner.
+**POLICY: the suite is part of every change.** New tools, improvements,
+and especially bug fixes — including bugs found live in the simulator —
+get their mock tests in the same change. A tool change that lands without
+its mock test is incomplete. (The dev-era script at
+`/tmp/opencode/test_fg_pm_mock.py` is superseded by this suite; the
+ephemeral prototype it tested is history.)
 
 ### 9.2 Live test
 
@@ -1061,6 +1073,16 @@ Ordered by value and risk:
   (`altimeter.cxx`): `setting-inhg` and `setting-hpa` are two views of one
   backing value, so `set_baro`'s inHg writes were already complete.
   Documented in §6.10.
+- **2026-12-14** — Tech debt cleared: permanent test suite under `tests/`.
+  `mock_fg.py` models the property store, FCS-derived chains with real
+  pause semantics, the gear lever latch, the 1+F flip-flop, the APPR/LOC
+  arm/disarm branches, the autopilot FBW gate, and the autobrake
+  preconditions; `test_fg_pm.py` covers all 14 tools' happy paths, every
+  guard error, and the pause-aware queued-action behaviors (53 tests,
+  plain asyncio runner, no new dependencies, exits non-zero on failure).
+  Policy recorded in the file headers, README, and §9.1: tests stay
+  current with every tool change — additions, improvements, and
+  especially bug fixes.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

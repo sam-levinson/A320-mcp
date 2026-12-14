@@ -1,0 +1,649 @@
+"""Complete mock test suite for the fg_pm.py MCP tools.
+
+Run from the repo root:
+
+    .venv/bin/python tests/test_fg_pm.py
+
+Uses tests/mock_fg.py (a mock FlightGear with real FCS-derivation and
+pause semantics) and calls the tool functions directly over HTTP — no
+MCP client needed. Exits non-zero if any test fails.
+
+POLICY (Bob's rule, 2026-12-14): this suite is part of every change.
+When you add a tool, improve one, or fix a bug — especially a bug found
+live in the simulator — extend or update these tests in the same change.
+A tool change that lands without its mock test is incomplete.
+"""
+
+import asyncio
+import sys
+import traceback
+import warnings
+from pathlib import Path
+
+# httpx/anyio leave an un-awaited connect coroutine behind when the target
+# port is refused (exercised by test_unreachable_flightgear_error); the
+# warning is a known artifact, not a defect in the tools under test.
+warnings.filterwarnings(
+    "ignore", message="coroutine 'connect_tcp.*' was never awaited"
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import fg_pm  # noqa: E402
+from fastmcp.exceptions import ToolError  # noqa: E402
+from mock_fg import MockFG  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def expect_tool_error(coro, snippet, note=""):
+    """Assert the coroutine raises ToolError containing snippet."""
+    try:
+        await coro
+    except ToolError as exc:
+        msg = str(exc)
+        assert snippet in msg, (
+            f"expected {snippet!r} in error, got: {msg}"
+        )
+        return msg
+    raise AssertionError(f"expected ToolError containing {snippet!r} {note}")
+
+
+def airborne(mock):
+    """Put the mock aircraft in the air."""
+    mock.set_prop("/fdm/jsbsim/position/wow", False)
+    mock.set_prop("/gear/gear[0]/wow", False)
+
+
+# ---------------------------------------------------------------------------
+# get_state
+# ---------------------------------------------------------------------------
+
+
+async def test_get_state_shape(mock):
+    s = await fg_pm.get_state()
+    assert s["sim"]["aircraft"] == "A320neo-PW"
+    assert s["sim"]["fcu_working"] is True
+    assert s["sim"]["paused"] is False
+    f = s["flight"]
+    assert f["on_ground"] is True
+    assert f["flaps"]["config_label"] == "0"
+    assert f["gear"]["legs_state"] == "down and locked"
+    assert f["gear"]["lever_label"] == "DOWN"
+    sit = s["situation"]
+    assert sit["fuel"]["total_lbs"] == 8500
+    assert len(sit["fuel"]["tanks_lbs"]) == 5
+    assert sit["baro"]["hPa"] == 1013
+    assert sit["baro"]["unit_left"] == "hPa"
+    assert sit["baro"]["unit_right"] == "hPa"
+    assert sit["qnh_sea_level_hPa"] == 1013
+    assert sit["wind"]["speed_kt"] == 5.0
+    assert sit["route"]["distance_remaining_nm"] == 42.0
+    assert sit["parking_brake"] is False
+    assert s["fcu"]["speed"]["mode"] == "managed"
+    assert s["fcu"]["heading"]["lat_engaged_label"] == "NAV"
+    assert s["radios"]["com1_mhz"] == 118.5
+    assert s["radios"]["transponder_mode"] == "STANDBY"
+
+
+async def test_get_state_reports_paused(mock):
+    mock.set_prop("/sim/freeze/master", True)
+    s = await fg_pm.get_state()
+    assert s["sim"]["paused"] is True
+
+
+# ---------------------------------------------------------------------------
+# set_speed
+# ---------------------------------------------------------------------------
+
+
+async def test_set_speed_selected_from_managed(mock):
+    r = await fg_pm.set_speed(knots=260, mode="selected")
+    spd = r["fcu"]["speed"]
+    assert spd["mode"] == "selected"
+    assert spd["kts"] == 260
+    assert spd["value_shown"] is True
+
+
+async def test_set_speed_mach(mock):
+    r = await fg_pm.set_speed(mach=0.8, mode="selected")
+    spd = r["fcu"]["speed"]
+    assert spd["unit"] == "mach"
+    assert abs(spd["mach"] - 0.8) < 0.0011
+
+
+async def test_set_speed_managed(mock):
+    mock.set_prop("/it-autoflight/input/spd-managed", False)
+    r = await fg_pm.set_speed(mode="managed")
+    assert r["fcu"]["speed"]["mode"] == "managed"
+
+
+async def test_set_speed_managed_unavailable(mock):
+    mock.set_prop("/it-autoflight/input/spd-managed", False)
+    mock.set_prop("/mock/crz-set", False)
+    await expect_tool_error(
+        fg_pm.set_speed(mode="managed"), "managed speed unavailable"
+    )
+
+
+async def test_set_speed_errors(mock):
+    await expect_tool_error(
+        fg_pm.set_speed(knots=250, mode="managed"),
+        "managed speed comes from the FMGC",
+    )
+    await expect_tool_error(
+        fg_pm.set_speed(mode="selected"), "provide exactly one of"
+    )
+    await expect_tool_error(
+        fg_pm.set_speed(knots=50, mode="selected"),
+        "must be between 100 and 399",
+    )
+
+
+# ---------------------------------------------------------------------------
+# set_heading
+# ---------------------------------------------------------------------------
+
+
+async def test_set_heading_selected(mock):
+    r = await fg_pm.set_heading(degrees=90, mode="selected")
+    h = r["fcu"]["heading"]
+    assert h["deg"] == 90
+    assert h["lat_mode"] == 0
+
+
+async def test_set_heading_managed(mock):
+    r = await fg_pm.set_heading(degrees=90, mode="managed")
+    assert r["fcu"]["heading"]["lat_mode"] == 1
+
+
+async def test_set_heading_managed_unavailable(mock):
+    mock.set_prop("/it-autoflight/input/lat", 0)
+    mock.set_prop("/mock/wp-valid", False)
+    await expect_tool_error(
+        fg_pm.set_heading(degrees=90, mode="managed"),
+        "managed heading unavailable",
+    )
+
+
+# ---------------------------------------------------------------------------
+# set_altitude
+# ---------------------------------------------------------------------------
+
+
+async def test_set_altitude_rounds_and_clamps(mock):
+    r = await fg_pm.set_altitude(24150)
+    assert r["fcu"]["altitude_ft"] == 24200
+    r = await fg_pm.set_altitude(60000)
+    assert r["fcu"]["altitude_ft"] == 49000
+    r = await fg_pm.set_altitude(0)
+    assert r["fcu"]["altitude_ft"] == 100
+
+
+# ---------------------------------------------------------------------------
+# tune_radio
+# ---------------------------------------------------------------------------
+
+
+async def test_tune_radio(mock):
+    r = await fg_pm.tune_radio(kind="com", radio=1, mhz=121.8)
+    assert abs(r["radios"]["com1_mhz"] - 121.8) < 0.001
+    r = await fg_pm.tune_radio(kind="nav", radio=1, mhz=111.7)
+    assert abs(r["radios"]["nav1_mhz"] - 111.7) < 0.001
+
+
+async def test_tune_radio_errors(mock):
+    await expect_tool_error(
+        fg_pm.tune_radio(kind="com", radio=4, mhz=121.8), "COM radio must be"
+    )
+    await expect_tool_error(
+        fg_pm.tune_radio(kind="com", radio=1, mhz=137.0),
+        "must be between 118.0 and 136.975",
+    )
+
+
+# ---------------------------------------------------------------------------
+# set_transponder
+# ---------------------------------------------------------------------------
+
+
+async def test_set_transponder_ground_auto_mode(mock):
+    r = await fg_pm.set_transponder(code="4271", mode="ALTITUDE")
+    assert r["radios"]["transponder_code"] == "4271"
+    assert r["radios"]["transponder_id_code"] == 4271
+    # On the ground the aircraft forces GROUND for ON/ALTITUDE
+    assert r["radios"]["transponder_mode"] == "GROUND"
+
+
+async def test_set_transponder_airborne_altitude(mock):
+    airborne(mock)
+    r = await fg_pm.set_transponder(mode="ALTITUDE")
+    assert r["radios"]["transponder_mode"] == "ALTITUDE"
+
+
+async def test_set_transponder_errors(mock):
+    await expect_tool_error(fg_pm.set_transponder(), "provide code=")
+    await expect_tool_error(
+        fg_pm.set_transponder(code="8210"), "four octal digits"
+    )
+
+
+# ---------------------------------------------------------------------------
+# set_flaps
+# ---------------------------------------------------------------------------
+
+
+async def test_set_flaps_1f_when_slow(mock):
+    # Parked at 0 kt: selecting 1 arms the 1+F flip-flop
+    r = await fg_pm.set_flaps(position=1)
+    fl = r["flaps"]
+    assert fl["config_label"] == "1+F"
+    assert fl["flap_cmd_deg"] == 10
+    assert fl["slat_cmd_deg"] == 18
+    assert fl["lever"] == 1
+
+
+async def test_set_flaps_conf_1_when_fast(mock):
+    mock.set_prop(
+        "/instrumentation/airspeed-indicator/indicated-speed-kt", 150.0
+    )
+    r = await fg_pm.set_flaps(position=1)
+    assert r["flaps"]["config_label"] == "1"
+    assert r["flaps"]["flap_cmd_deg"] == 0
+
+
+async def test_set_flaps_detents(mock):
+    r = await fg_pm.set_flaps(position=2)
+    assert r["flaps"]["config"] == 3
+    assert r["flaps"]["flap_cmd_deg"] == 15
+    assert r["flaps"]["slat_cmd_deg"] == 22
+    r = await fg_pm.set_flaps(position=3)
+    assert r["flaps"]["config"] == 4
+    assert r["flaps"]["flap_cmd_deg"] == 20
+    r = await fg_pm.set_flaps(position="FULL")
+    assert r["flaps"]["config"] == 5
+    assert r["flaps"]["slat_cmd_deg"] == 27
+    assert r["flaps"]["flap_cmd_deg"] == 35  # clipped by /options/maxflap
+    r = await fg_pm.set_flaps(position=0)
+    assert r["flaps"]["config"] == 0
+
+
+async def test_set_flaps_1f_auto_retract_at_210kt(mock):
+    await fg_pm.set_flaps(position=1)
+    assert (await fg_pm.get_state())["flight"]["flaps"]["config_label"] == "1+F"
+    mock.set_prop(
+        "/instrumentation/airspeed-indicator/indicated-speed-kt", 220.0
+    )
+    s = await fg_pm.get_state()
+    assert s["flight"]["flaps"]["config_label"] == "1"
+
+
+async def test_set_flaps_invalid_position(mock):
+    await expect_tool_error(
+        fg_pm.set_flaps(position="UP"), "must be 0, 1, 2, 3"
+    )
+
+
+async def test_set_flaps_paused_is_queued_action(mock):
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(fg_pm.set_flaps(position=1), "paused")
+    # The raw lever latched; the derived FCS chain stayed frozen
+    assert mock.get_prop("/controls/flight/flaps") == 0.2
+    assert mock.get_prop("/controls/flight/flaps-input") == 0
+
+
+# ---------------------------------------------------------------------------
+# set_gear
+# ---------------------------------------------------------------------------
+
+
+async def test_set_gear_up_refused_on_ground(mock):
+    before = await fg_pm._gear_snapshot()
+    await expect_tool_error(fg_pm.set_gear(command="up"), "Unable gear up")
+    after = await fg_pm._gear_snapshot()
+    assert after["lever_label"] == before["lever_label"] == "DOWN"
+    assert after["legs_state"] == "down and locked"
+
+
+async def test_set_gear_down_on_ground_goes_to_gate(mock):
+    r = await fg_pm.set_gear(command="down")
+    g = r["gear"]
+    assert g["command"] == "down"
+    assert g["lever_cockpit"] == 2  # down-side gate, not latched 3
+
+
+async def test_set_gear_airborne_cycle(mock):
+    airborne(mock)
+    r = await fg_pm.set_gear(command="up")
+    assert r["gear"]["lever_cockpit"] == 0
+    r = await fg_pm.set_gear(command="down")
+    assert r["gear"]["lever_cockpit"] == 3
+
+
+async def test_set_gear_paused_is_queued_action(mock):
+    airborne(mock)
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(fg_pm.set_gear(command="up"), "paused")
+    assert mock.get_prop("/controls/gear/lever-cockpit") == 0  # latched
+    assert mock.get_prop("/controls/gear/lever") == 1  # frozen (cached)
+
+
+# ---------------------------------------------------------------------------
+# press_fcu_button
+# ---------------------------------------------------------------------------
+
+
+async def test_press_fcu_button_spd_mach(mock):
+    r = await fg_pm.press_fcu_button(button="SPD/MACH")
+    assert r["fcu"]["speed"]["unit"] == "mach"
+
+
+async def test_press_fcu_button_hdg_trk(mock):
+    r = await fg_pm.press_fcu_button(button="HDG/TRK")
+    assert r["fcu"]["heading"]["trk_fpa"] is True
+
+
+async def test_press_fcu_button_unit_toggles_work_paused(mock):
+    # Input/custom-level writes settle instantly, even while paused
+    mock.set_prop("/sim/freeze/master", True)
+    r = await fg_pm.press_fcu_button(button="SPD/MACH")
+    assert r["fcu"]["speed"]["unit"] == "mach"
+
+
+async def test_press_fcu_button_appr_arms(mock):
+    airborne(mock)
+    r = await fg_pm.press_fcu_button(button="APPR")
+    ap = r["fcu"]["autopilot"]
+    assert ap["gs_armed"] is True
+    assert ap["loc_armed"] is True
+
+
+async def test_press_fcu_button_appr_disarms(mock):
+    airborne(mock)
+    await fg_pm.press_fcu_button(button="APPR")
+    r = await fg_pm.press_fcu_button(button="APPR")
+    ap = r["fcu"]["autopilot"]
+    assert ap["gs_armed"] is False
+    assert ap["loc_armed"] is False
+
+
+async def test_press_fcu_button_loc_silent_noop_on_ground(mock):
+    await expect_tool_error(fg_pm.press_fcu_button(button="LOC"), "airborne")
+
+
+async def test_press_fcu_button_appr_paused(mock):
+    airborne(mock)
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(
+        fg_pm.press_fcu_button(button="APPR"), "paused"
+    )
+
+
+async def test_press_fcu_button_invalid(mock):
+    await expect_tool_error(fg_pm.press_fcu_button(button="EXPED"), "button must be")
+
+
+# ---------------------------------------------------------------------------
+# set_autopilot
+# ---------------------------------------------------------------------------
+
+
+async def test_set_autopilot_engage(mock):
+    r = await fg_pm.set_autopilot(ap1=True, athr=True)
+    ap = r["fcu"]["autopilot"]
+    assert ap["ap1"] is True
+    assert ap["athr"] is True
+
+
+async def test_set_autopilot_skip_and_disengage(mock):
+    await fg_pm.set_autopilot(ap1=True)
+    r = await fg_pm.set_autopilot(ap1=True)  # already engaged: skip
+    assert r["fcu"]["autopilot"]["ap1"] is True
+    r = await fg_pm.set_autopilot(ap1=False)  # active disconnect
+    assert r["fcu"]["autopilot"]["ap1"] is False
+
+
+async def test_set_autopilot_blocked_engage(mock):
+    mock.set_prop("/mock/fbw-ok", False)
+    await expect_tool_error(fg_pm.set_autopilot(ap1=True), "did not match")
+
+
+async def test_set_autopilot_paused(mock):
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(fg_pm.set_autopilot(ap2=True), "paused")
+
+
+async def test_set_autopilot_requires_an_argument(mock):
+    await expect_tool_error(fg_pm.set_autopilot(), "provide at least one")
+
+
+# ---------------------------------------------------------------------------
+# set_baro
+# ---------------------------------------------------------------------------
+
+
+async def test_set_baro_inhg(mock):
+    r = await fg_pm.set_baro(inhg=29.91)
+    b = r["baro"]
+    assert abs(b["inHg"] - 29.91) < 0.005
+    assert b["hPa"] == 1013
+    assert b["std"] is False
+    assert abs(b["iesi_inHg"] - 29.91) < 0.005
+    assert b["iesi_std"] is False
+
+
+async def test_set_baro_hpa(mock):
+    r = await fg_pm.set_baro(hpa=1013)
+    assert abs(r["baro"]["inHg"] - 1013 / 33.8639) < 0.005
+    assert r["baro"]["hPa"] == 1013
+
+
+async def test_set_baro_std(mock):
+    await fg_pm.set_baro(inhg=29.91)  # oldqnh will capture this
+    r = await fg_pm.set_baro(std=True)
+    b = r["baro"]
+    assert b["std"] is True
+    assert b["inHg"] == 29.92
+    assert b["iesi_std"] is True
+    # The aircraft's toggle saved the previous QNH for restore
+    assert mock.get_prop("/instrumentation/altimeter[0]/oldqnh") == 29.91
+    assert mock.get_prop("/instrumentation/altimeter[6]/oldqnh") == 29.91
+
+
+async def test_set_baro_errors(mock):
+    await expect_tool_error(fg_pm.set_baro(), "provide exactly one")
+    await expect_tool_error(fg_pm.set_baro(inhg=29.9, hpa=1013), "exactly one")
+    await expect_tool_error(
+        fg_pm.set_baro(std=True, inhg=29.9), "not both"
+    )
+    await expect_tool_error(
+        fg_pm.set_baro(inhg=25.0), "must be between 27.5 and 31.5"
+    )
+
+
+# ---------------------------------------------------------------------------
+# set_course
+# ---------------------------------------------------------------------------
+
+
+async def test_set_course(mock):
+    r = await fg_pm.set_course(unit="ls1", degrees=225)
+    assert abs(r["courses"]["ls1"] - 225) < 0.5
+
+
+async def test_set_course_wraps_360(mock):
+    r = await fg_pm.set_course(unit="vor1", degrees=370)
+    assert abs(r["courses"]["vor1"] - 10) < 0.5
+
+
+async def test_set_course_invalid_unit(mock):
+    await expect_tool_error(fg_pm.set_course(unit="ils", degrees=90), "unit must be")
+
+
+# ---------------------------------------------------------------------------
+# set_autobrake
+# ---------------------------------------------------------------------------
+
+
+async def test_set_autobrake_airborne_lo_med(mock):
+    airborne(mock)
+    r = await fg_pm.set_autobrake(mode="lo")
+    assert r["autobrake"]["mode"] == "LO"
+    assert r["autobrake"]["deceleration"] == 2.0
+    r = await fg_pm.set_autobrake(mode="med")
+    assert r["autobrake"]["mode"] == "MED"
+    assert r["autobrake"]["deceleration"] == 3.0
+
+
+async def test_set_autobrake_max_is_ground_rto(mock):
+    # Parked at 0 kt: MAX arms (the RTO case)
+    r = await fg_pm.set_autobrake(mode="max")
+    assert r["autobrake"]["mode"] == "MAX (RTO)"
+    assert r["autobrake"]["deceleration"] == 6.0
+
+
+async def test_set_autobrake_precondition_errors(mock):
+    # LO on the ground: silent no-op in the aircraft -> tool raises
+    await expect_tool_error(fg_pm.set_autobrake(mode="lo"), "did not arm")
+    # MAX airborne: also a no-op
+    airborne(mock)
+    await expect_tool_error(fg_pm.set_autobrake(mode="max"), "did not arm")
+
+
+async def test_set_autobrake_off(mock):
+    airborne(mock)
+    await fg_pm.set_autobrake(mode="lo")
+    r = await fg_pm.set_autobrake(mode="off")
+    assert r["autobrake"]["mode"] == "OFF"
+    assert r["autobrake"]["deceleration"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# set_parking_brake
+# ---------------------------------------------------------------------------
+
+
+async def test_set_parking_brake(mock):
+    r = await fg_pm.set_parking_brake(on=True)
+    assert r["parking_brake"] is True
+    assert mock.get_prop("/controls/gear/brake-parking") is True
+    r = await fg_pm.set_parking_brake(on=False)
+    assert r["parking_brake"] is False
+
+
+async def test_set_parking_brake_airborne_challenge(mock):
+    airborne(mock)
+    await expect_tool_error(
+        fg_pm.set_parking_brake(on=True), "Unable parking brake ON while airborne"
+    )
+    # Releasing is always allowed
+    r = await fg_pm.set_parking_brake(on=False)
+    assert r["parking_brake"] is False
+
+
+# ---------------------------------------------------------------------------
+# FgLink itself
+# ---------------------------------------------------------------------------
+
+
+async def test_unreachable_flightgear_error(mock):
+    dead = fg_pm.FgLink("http://127.0.0.1:1")  # nothing listens here
+    original = fg_pm.FG
+    fg_pm.FG = dead
+    try:
+        await expect_tool_error(fg_pm.get_state(), "cannot reach FlightGear")
+    finally:
+        await dead.close()
+        fg_pm.FG = original
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+TESTS = [
+    test_get_state_shape,
+    test_get_state_reports_paused,
+    test_set_speed_selected_from_managed,
+    test_set_speed_mach,
+    test_set_speed_managed,
+    test_set_speed_managed_unavailable,
+    test_set_speed_errors,
+    test_set_heading_selected,
+    test_set_heading_managed,
+    test_set_heading_managed_unavailable,
+    test_set_altitude_rounds_and_clamps,
+    test_tune_radio,
+    test_tune_radio_errors,
+    test_set_transponder_ground_auto_mode,
+    test_set_transponder_airborne_altitude,
+    test_set_transponder_errors,
+    test_set_flaps_1f_when_slow,
+    test_set_flaps_conf_1_when_fast,
+    test_set_flaps_detents,
+    test_set_flaps_1f_auto_retract_at_210kt,
+    test_set_flaps_invalid_position,
+    test_set_flaps_paused_is_queued_action,
+    test_set_gear_up_refused_on_ground,
+    test_set_gear_down_on_ground_goes_to_gate,
+    test_set_gear_airborne_cycle,
+    test_set_gear_paused_is_queued_action,
+    test_press_fcu_button_spd_mach,
+    test_press_fcu_button_hdg_trk,
+    test_press_fcu_button_unit_toggles_work_paused,
+    test_press_fcu_button_appr_arms,
+    test_press_fcu_button_appr_disarms,
+    test_press_fcu_button_loc_silent_noop_on_ground,
+    test_press_fcu_button_appr_paused,
+    test_press_fcu_button_invalid,
+    test_set_autopilot_engage,
+    test_set_autopilot_skip_and_disengage,
+    test_set_autopilot_blocked_engage,
+    test_set_autopilot_paused,
+    test_set_autopilot_requires_an_argument,
+    test_set_baro_inhg,
+    test_set_baro_hpa,
+    test_set_baro_std,
+    test_set_baro_errors,
+    test_set_course,
+    test_set_course_wraps_360,
+    test_set_course_invalid_unit,
+    test_set_autobrake_airborne_lo_med,
+    test_set_autobrake_max_is_ground_rto,
+    test_set_autobrake_precondition_errors,
+    test_set_autobrake_off,
+    test_set_parking_brake,
+    test_set_parking_brake_airborne_challenge,
+    test_unreachable_flightgear_error,
+]
+
+
+async def main() -> int:
+    mock = MockFG()
+    mock.start()
+    fg_pm.FG = fg_pm.FgLink(mock.url)
+    failures = 0
+    try:
+        for test in TESTS:
+            mock.reset()
+            try:
+                await test(mock)
+                print(f"PASS  {test.__name__}")
+            except Exception:
+                failures += 1
+                print(f"FAIL  {test.__name__}")
+                print("      " + traceback.format_exc().replace("\n", "\n      "))
+    finally:
+        await fg_pm.FG.close()
+        mock.stop()
+
+    print()
+    print(f"{len(TESTS) - failures}/{len(TESTS)} tests passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
