@@ -1309,6 +1309,70 @@ async def set_fpa(degrees: float) -> dict[str, Any]:
     return {"fcu": await _fcu_snapshot()}
 
 
+@mcp.tool
+async def set_vertical_mode(mode: Literal["open", "managed"]) -> dict[str, Any]:
+    """Pull or push the ALT knob to engage vertical guidance (PM action).
+
+    Args:
+        mode: "open" pulls the ALT knob — open climb/descent (FLCH):
+            pitch-for-speed guidance toward the FCU window altitude,
+            thrust at idle (descent) or climb thrust (climb). The FMA
+            shows SPD CLB or SPD DES. "managed" pushes the ALT knob —
+            the FMGC's managed CLB/DES, targeting the FMGC constraint
+            or the FCU window (whichever is more restrictive). The FMA
+            shows CLB or DES.
+
+    The direction is automatic: climb if the window is above, descend
+    if below. With the window within 250 ft of the current altitude,
+    the aircraft captures directly (ALT CAP). Set the window first with
+    set_altitude. Engages only while airborne with the FD or AP on,
+    like V/S and FPA.
+    """
+    await _require_fcu()
+    await _require_airborne(
+        "open/managed vertical modes engage only while airborne (the "
+        "aircraft forces the vertical mode to none on the ground)."
+    )
+
+    if mode == "open":
+        await FG.nasal("fcu.FCUController.ALTPull();")
+        expected_input = 4
+    else:
+        await FG.nasal("fcu.FCUController.ALTPush();")
+        expected_input = 8
+
+    # Both paths engage through FLCH (output vert 4) per the FMGC
+    # source; a window within 250 ft captures immediately (vert 0).
+    snap = await _fcu_snapshot()
+
+    def ok(s: dict[str, Any]) -> bool:
+        return (
+            s["vertical"]["mode"] == expected_input
+            and s["vertical"]["vert_engaged"] in (0, 4)
+        )
+
+    if not ok(snap):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the ALT knob action latched, but "
+                "the FMGC engaged state only settles when the sim is "
+                "unpaused. Treat this as a queued action."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _fcu_snapshot()
+            if ok(snap):
+                break
+        else:
+            raise ToolError(
+                f"could not engage {mode} vertical mode "
+                f"(input={snap['vertical']['mode']!r}, "
+                f"engaged={snap['vertical']['vert_engaged']!r}). "
+                "Are the FD or AP engaged and the aircraft airborne?"
+            )
+    return {"fcu": snap}
+
+
 SPEEDBRAKE_LEVER = {
     # (lever axis value, ARM latch) — verified against the switch chain in
     # Systems/a320-spoilers.xml: the ARM latch self-cancels once the lever

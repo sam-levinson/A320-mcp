@@ -57,7 +57,7 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 
 | Path | Role | Current state (2026-12-10) |
 | --- | --- | --- |
-| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 17 tools including VS/FPA and speedbrake; situation block; permanent `tests/` suite |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 18 tools including open/managed vertical modes; situation block; permanent `tests/` suite |
 | `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
 | `~/swapdisk/fpctl` | Bob's ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `c2bb952`, clean, current with upstream `main`; `fgfs/Protocol/fpctl.xml` matches the deployed file (fields 17/18 = `kts-display`/`mach-display`, field 21 = ALT managed dot) |
 
@@ -552,8 +552,18 @@ Verified against `Nasal/FMGC/FCU.nas` (VSPush/VSPull/VSAdjust/TRKFPA,
   m8" in the source; unfinished upstream) and `ALTPull` sets 4 (FLCH).
   Neither is exposed yet; a future "open descent" tool would use
   `ALTPull`.
-- Approaching the FCU altitude in V/S, the aircraft captures
+- **Approaching the FCU altitude in V/S, the aircraft captures
   automatically (ALT CAP) per the FMGC-b altitude-capture logic.
+- **ALT knob push/pull (the vertical guidance modes)**: `ALTPull` sets
+  `input/vert = 4` (FLCH — the open climb/descent, FMA "SPD CLB" or
+  "SPD DES" via `updateThrustMode`); `ALTPush` sets `input/vert = 8`
+  (CLB/DES — the managed mode, which routes through the same FLCH
+  machinery with `managedModeOn = 1`, FMA "CLB" or "DES"). Both compute
+  `altDiff` from the FCU window vs current altitude: ≥250 ft engages
+  FLCH, <250 ft captures directly (ALT CAP). The "He don't work yet m8"
+  source comment on vert 8 is stale — `managedClb`/`managedDes`/
+  `armClb`/`armDes` all exist and are wired up. The MCP's
+  `set_vertical_mode(mode="open"/"managed")` wraps both entry points.
 
 ### 6.13 Speedbrake / spoilers
 
@@ -636,6 +646,7 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 | `set_autopilot` | `(ap1, ap2, athr, fd1, fd2)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
 | `set_vertical_speed` | `(fpm)` | Switches the display out of TRK/FPA if needed (TRKFPA), engages via `VSPull`, writes the knob-rounded target, replicates the `vs-fcu-display` window format; verified on input and engaged output; airborne-only; pause-aware. |
 | `set_fpa` | `(degrees)` | Switches the display to TRK/FPA if needed, engages via `VSPull`, writes the 0.1°-rounded target clamped ±9.9; verified; airborne-only; pause-aware. |
+| `set_vertical_mode` | `(mode)` | "open" = ALT knob pull → FLCH (SPD CLB/SPD DES), "managed" = ALT knob push → CLB/DES (both engage through output vert 4 per the FMGC source); direction automatic from altDiff; ALT CAP within 250 ft; airborne-only; pause-aware. |
 | `set_speedbrake` | `(position)` | down/arm/half/full: writes the lever axis and ARM latch in the aircraft's required order (latch cancels past 0.1); settle-verifies the derived lever mapping; pause-aware; reports deployment. fpctl has no speedbrake control. |
 | `set_baro` | `(std, inhg, hpa)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. |
 | `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
@@ -684,10 +695,11 @@ preconditions, side effects, and failure modes.
   `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
   `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
-  `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_baro`, `set_course`,
-  `set_autobrake`, `set_parking_brake`, `set_speedbrake`.
+  `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_vertical_mode`,
+  `set_baro`, `set_course`, `set_autobrake`, `set_parking_brake`,
+  `set_speedbrake`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation and pause
-  semantics) and `tests/test_fg_pm.py` (69 tests, plain asyncio runner —
+  semantics) and `tests/test_fg_pm.py` (76 tests, plain asyncio runner —
   see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
@@ -900,7 +912,7 @@ after every change:
   Mock precondition knobs (`/mock/wp-valid`, `/mock/crz-set`,
   `/mock/cost-index-set`, `/mock/fbw-ok`) let tests exercise failure
   paths.
-- `tests/test_fg_pm.py` — 69 tests over all 17 tools: happy paths, every
+- `tests/test_fg_pm.py` — 76 tests over all 18 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   and the unreachable-FlightGear error. Plain asyncio runner; stdlib mock;
@@ -1169,6 +1181,16 @@ Ordered by value and risk:
   courses alongside the frequencies, and the situation block reports
   autobrake mode/active/deceleration. Every one of the 16 setting tools
   now has its state visible in `get_state`.
+- **2026-12-14** — Added `set_vertical_mode` (tool 18, at Bob's request):
+  the ALT knob pull/push actions for open and managed vertical guidance.
+  "open" calls `ALTPull` → FLCH (FMA SPD CLB/SPD DES, pitch-for-speed
+  toward the FCU window); "managed" calls `ALTPush` → CLB/DES (both
+  engage through output vert 4 per the FMGC source — `managedClb`
+  routes through the FLCH machinery with `managedModeOn = 1`). The
+  "He don't work yet m8" comment in the source is stale: managed
+  CLB/DES has full code (managedClb/managedDes/armClb/armDes). ALT CAP
+  within 250 ft of the window. Direction automatic from altDiff. Suite
+  now 76 tests.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

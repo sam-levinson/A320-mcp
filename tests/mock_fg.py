@@ -118,6 +118,7 @@ class MockFG:
             "/it-autoflight/input/vert": 9,
             "/it-autoflight/input/vs": 0,
             "/it-autoflight/input/fpa": 0.0,
+            "/it-autoflight/internal/managed-mode-on": False,
             "/it-autoflight/input/ap1": False,
             "/it-autoflight/input/ap2": False,
             "/it-autoflight/input/athr": False,
@@ -305,10 +306,24 @@ class MockFG:
                     return 9
                 return int(p["/it-autoflight/input/lat"])
             if name == "vert":
-                # Same listener shape for input/vert (FMGC-b.nas).
+                # The input/vert listener: engage only airborne with
+                # FD/AP; on the ground it runs the arm path instead.
                 if not fd_or_ap or bool(p["/fdm/jsbsim/position/wow"]):
                     return 9
-                return int(p["/it-autoflight/input/vert"])
+                vert_in = int(p["/it-autoflight/input/vert"])
+                if vert_in in (4, 8):
+                    # Both open (ALTPull) and managed (ALTPush) engage
+                    # through the FLCH machinery per FMGC-b.nas; a window
+                    # within 250 ft captures immediately (ALT CAP).
+                    alt_diff = float(
+                        p["/it-autoflight/input/alt"]
+                    ) - float(
+                        p["/instrumentation/altimeter/indicated-altitude-ft"]
+                    )
+                    if abs(alt_diff) >= 250:
+                        return 4  # FLCH engaged
+                    return 0  # ALT CAP
+                return vert_in
             if name == "loc-arm":
                 lat = int(p["/it-autoflight/input/lat"])
                 vert = int(p["/it-autoflight/input/vert"])
@@ -325,6 +340,16 @@ class MockFG:
                 return {0: "HDG", 1: "LNAV", 2: "LOC"}.get(out_lat, "")
             if name == "vert":
                 out_vert = self._compute("/it-autoflight/output/vert")
+                if out_vert == 4:
+                    # FLCH: SPD CLB/SPD DES (open) or CLB/DES (managed)
+                    alt_diff = float(
+                        p["/it-autoflight/input/alt"]
+                    ) - float(
+                        p["/instrumentation/altimeter/indicated-altitude-ft"]
+                    )
+                    if bool(p.get("/it-autoflight/internal/managed-mode-on")):
+                        return "CLB" if alt_diff >= 0 else "DES"
+                    return "SPD CLB" if alt_diff >= 0 else "SPD DES"
                 return {0: "ALT HLD", 1: "V/S", 2: "G/S", 5: "FPA"}.get(
                     out_vert, ""
                 )
@@ -511,6 +536,12 @@ class MockFG:
             p["/it-autoflight/input/vert"] = (
                 5 if p["/it-autoflight/custom/trk-fpa"] else 1
             )
+        elif fn == "ALTPull":
+            p["/it-autoflight/input/vert"] = 4
+            p["/it-autoflight/internal/managed-mode-on"] = False
+        elif fn == "ALTPush":
+            p["/it-autoflight/input/vert"] = 8
+            p["/it-autoflight/internal/managed-mode-on"] = True
         elif fn in ("LOCButton", "APPRButton"):
             self._appr_button(fn)
         elif fn in ("AP1", "AP2", "ATHR"):

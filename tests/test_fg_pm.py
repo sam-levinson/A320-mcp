@@ -720,6 +720,76 @@ async def test_set_speedbrake_invalid(mock):
 
 
 # ---------------------------------------------------------------------------
+# set_vertical_mode (ALT knob open/managed)
+# ---------------------------------------------------------------------------
+
+
+async def test_set_vertical_mode_open_descent(mock):
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 2000)  # window below
+    r = await fg_pm.set_vertical_mode(mode="open")
+    v = r["fcu"]["vertical"]
+    assert v["mode"] == 4
+    assert v["mode_label"] == "FLCH"
+    assert v["vert_engaged"] == 4
+    assert r["fcu"]["fma"]["vert"] == "SPD DES"
+
+
+async def test_set_vertical_mode_open_climb(mock):
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 5000)  # window above
+    r = await fg_pm.set_vertical_mode(mode="open")
+    assert r["fcu"]["vertical"]["vert_engaged"] == 4
+    assert r["fcu"]["fma"]["vert"] == "SPD CLB"
+
+
+async def test_set_vertical_mode_managed_descent(mock):
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 2000)
+    r = await fg_pm.set_vertical_mode(mode="managed")
+    v = r["fcu"]["vertical"]
+    assert v["mode"] == 8  # input/vert = 8 (CLB/DES)
+    assert v["vert_engaged"] == 4  # engages through FLCH per FMGC source
+    assert r["fcu"]["fma"]["vert"] == "DES"
+
+
+async def test_set_vertical_mode_managed_climb(mock):
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 5000)
+    r = await fg_pm.set_vertical_mode(mode="managed")
+    assert r["fcu"]["fma"]["vert"] == "CLB"
+
+
+async def test_set_vertical_mode_alt_cap_when_close(mock):
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 3100)  # within 250 ft
+    r = await fg_pm.set_vertical_mode(mode="open")
+    v = r["fcu"]["vertical"]
+    assert v["mode"] == 4
+    assert v["vert_engaged"] == 0  # ALT CAP, not FLCH
+
+
+async def test_set_vertical_mode_refused_on_ground(mock):
+    await expect_tool_error(
+        fg_pm.set_vertical_mode(mode="open"), "Unable while weight-on-wheels"
+    )
+
+
+async def test_set_vertical_mode_paused(mock):
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 2000)
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(fg_pm.set_vertical_mode(mode="open"), "paused")
+    assert mock.get_prop("/it-autoflight/input/vert") == 4  # latched
+
+
+# ---------------------------------------------------------------------------
 # FgLink itself
 # ---------------------------------------------------------------------------
 
@@ -808,6 +878,13 @@ TESTS = [
     test_set_speedbrake_down,
     test_set_speedbrake_paused_is_queued,
     test_set_speedbrake_invalid,
+    test_set_vertical_mode_open_descent,
+    test_set_vertical_mode_open_climb,
+    test_set_vertical_mode_managed_descent,
+    test_set_vertical_mode_managed_climb,
+    test_set_vertical_mode_alt_cap_when_close,
+    test_set_vertical_mode_refused_on_ground,
+    test_set_vertical_mode_paused,
     test_unreachable_flightgear_error,
 ]
 

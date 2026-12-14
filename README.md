@@ -36,6 +36,7 @@ Implemented for the first ground test:
 | `set_autopilot` | AP1/AP2, A/THR, FD1/FD2 — verified on the engaged output state |
 | `set_vertical_speed` | Engage V/S and set the target rate (airborne only, knob-rounded) |
 | `set_fpa` | Engage FPA and set the target angle (airborne only, TRK/FPA handled) |
+| `set_vertical_mode` | ALT knob pull (open climb/descent, FLCH) or push (managed CLB/DES) |
 | `set_speedbrake` | Lever DOWN/ARM/HALF/FULL; ARM auto-deploys ground spoilers at touchdown (fpctl has no speedbrake control) |
 | `set_baro` | QNH (inHg or hPa) or STD; main and standby in agreement |
 | `set_course` | LS1 / VOR1 / VOR2 selected course (the RAD NAV values) |
