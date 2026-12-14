@@ -36,6 +36,7 @@ Implemented for the first ground test:
 | `set_autopilot` | AP1/AP2, A/THR, FD1/FD2 — verified on the engaged output state |
 | `set_vertical_speed` | Engage V/S and set the target rate (airborne only, knob-rounded) |
 | `set_fpa` | Engage FPA and set the target angle (airborne only, TRK/FPA handled) |
+| `set_speedbrake` | Lever DOWN/ARM/HALF/FULL; ARM auto-deploys ground spoilers at touchdown (fpctl has no speedbrake control) |
 | `set_baro` | QNH (inHg or hPa) or STD; main and standby in agreement |
 | `set_course` | LS1 / VOR1 / VOR2 selected course (the RAD NAV values) |
 | `set_autobrake` | OFF/LO/MED/MAX with the aircraft's arming preconditions enforced |
@@ -173,7 +174,9 @@ Notes:
   airborne-only; `"max"` is the ground RTO mode (below 40 kt).
   `set_vertical_speed` and `set_fpa` also refuse on the ground: the
   aircraft's input/vert listener forces the vertical mode to none while
-  weight-on-wheels.
+  weight-on-wheels. `set_speedbrake` works anywhere — the aircraft's own
+  interlocks govern deployment (ARM auto-deploys ground spoilers at
+  touchdown with thrust idle and groundspeed ≥ 72 kt).
 - Managed speed needs a cruise speed and cost index in the FMGC. On a cold
   aircraft, use `mode="selected"`.
 - Managed heading needs an active flight plan with a valid TO waypoint, plus

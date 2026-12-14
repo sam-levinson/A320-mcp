@@ -53,9 +53,11 @@ async def expect_tool_error(coro, snippet, note=""):
 
 
 def airborne(mock):
-    """Put the mock aircraft in the air."""
+    """Put the mock aircraft in the air (all weight-on-wheels flags)."""
     mock.set_prop("/fdm/jsbsim/position/wow", False)
     mock.set_prop("/gear/gear[0]/wow", False)
+    mock.set_prop("/fdm/jsbsim/gear/unit[1]/WOW", False)
+    mock.set_prop("/fdm/jsbsim/gear/unit[2]/WOW", False)
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +632,90 @@ async def test_set_fpa_refused_on_ground(mock):
 
 
 # ---------------------------------------------------------------------------
+# set_speedbrake
+# ---------------------------------------------------------------------------
+
+
+async def test_set_speedbrake_arm(mock):
+    r = await fg_pm.set_speedbrake(position="arm")
+    sb = r["speedbrake"]
+    assert sb["armed"] is True
+    assert sb["lever"] == 0.0
+    assert sb["lever_input"] == 0.0
+    # Thrust levers not at idle: nothing deploys
+    assert sb["auto_deployed"] == 0.0
+
+
+async def test_set_speedbrake_extend_cancels_arm(mock):
+    await fg_pm.set_speedbrake(position="arm")
+    r = await fg_pm.set_speedbrake(position="half")
+    assert r["speedbrake"]["armed"] is False
+    assert r["speedbrake"]["lever_input"] == 0.5
+
+
+async def test_set_speedbrake_flight_deflection_limited(mock):
+    airborne(mock)
+    r = await fg_pm.set_speedbrake(position="full")
+    assert r["speedbrake"]["lever_input"] == 1.0
+    # In flight the aircraft clips deployment to 0.4 (max-spoiler)
+    assert abs(r["speedbrake"]["deployment"] - 0.4) < 0.001
+    r = await fg_pm.set_speedbrake(position="half")
+    assert r["speedbrake"]["lever_input"] == 0.5
+    assert abs(r["speedbrake"]["deployment"] - 0.4) < 0.001  # also clipped
+    # On the ground there is no flight clip
+    mock.set_prop("/fdm/jsbsim/position/wow", True)
+    mock.set_prop("/fdm/jsbsim/gear/unit[1]/WOW", True)
+    mock.set_prop("/fdm/jsbsim/gear/unit[2]/WOW", True)
+    r = await fg_pm.set_speedbrake(position="half")
+    assert abs(r["speedbrake"]["deployment"] - 0.625) < 0.001
+
+
+async def test_speedbrake_auto_deploy_on_touchdown(mock):
+    airborne(mock)
+    mock.set_prop("/systems/fadec/control-1/detent", 0)  # thrust idle
+    mock.set_prop("/systems/fadec/control-2/detent", 0)
+    mock.set_prop("/velocities/groundspeed-kt", 80.0)
+    await fg_pm.set_speedbrake(position="arm")
+    sb = await fg_pm._speedbrake_snapshot()
+    assert sb["auto_deployed"] == 0.0  # still airborne
+
+    # One main compresses: partial lift dump (0.2 = 10 degrees)
+    mock.set_prop("/fdm/jsbsim/gear/unit[1]/WOW", True)
+    sb = await fg_pm._speedbrake_snapshot()
+    assert sb["auto_deployed"] == 0.2
+
+    # Both mains: full ground spoilers
+    mock.set_prop("/fdm/jsbsim/gear/unit[2]/WOW", True)
+    sb = await fg_pm._speedbrake_snapshot()
+    assert sb["auto_deployed"] == 1.0
+    assert abs(sb["deployment"] - 1.0) < 0.001  # no flight clip on ground
+
+    # Thrust application stows them
+    mock.set_prop("/systems/fadec/control-1/detent", 1)
+    sb = await fg_pm._speedbrake_snapshot()
+    assert sb["auto_deployed"] == 0.0
+
+
+async def test_set_speedbrake_down(mock):
+    await fg_pm.set_speedbrake(position="half")
+    r = await fg_pm.set_speedbrake(position="down")
+    sb = r["speedbrake"]
+    assert sb["lever"] == 0.0
+    assert sb["armed"] is False
+    assert sb["deployment"] == 0.0
+
+
+async def test_set_speedbrake_paused_is_queued(mock):
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(fg_pm.set_speedbrake(position="half"), "paused")
+    assert mock.get_prop("/controls/flight/speedbrake") == 0.5  # latched
+
+
+async def test_set_speedbrake_invalid(mock):
+    await expect_tool_error(fg_pm.set_speedbrake(position="up"), "must be")
+
+
+# ---------------------------------------------------------------------------
 # FgLink itself
 # ---------------------------------------------------------------------------
 
@@ -711,6 +797,13 @@ TESTS = [
     test_set_fpa_switches_display_from_vs,
     test_set_fpa_clamps_and_rounds_like_the_knob,
     test_set_fpa_refused_on_ground,
+    test_set_speedbrake_arm,
+    test_set_speedbrake_extend_cancels_arm,
+    test_set_speedbrake_flight_deflection_limited,
+    test_speedbrake_auto_deploy_on_touchdown,
+    test_set_speedbrake_down,
+    test_set_speedbrake_paused_is_queued,
+    test_set_speedbrake_invalid,
     test_unreachable_flightgear_error,
 ]
 

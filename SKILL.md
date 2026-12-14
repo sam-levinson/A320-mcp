@@ -57,7 +57,7 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 
 | Path | Role | Current state (2026-12-10) |
 | --- | --- | --- |
-| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 16 tools including VS/FPA; situation block; permanent `tests/` suite |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 17 tools including VS/FPA and speedbrake; situation block; permanent `tests/` suite |
 | `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
 | `~/swapdisk/fpctl` | Bob's ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `c2bb952`, clean, current with upstream `main`; `fgfs/Protocol/fpctl.xml` matches the deployed file (fields 17/18 = `kts-display`/`mach-display`, field 21 = ALT managed dot) |
 
@@ -555,6 +555,34 @@ Verified against `Nasal/FMGC/FCU.nas` (VSPush/VSPull/VSAdjust/TRKFPA,
 - Approaching the FCU altitude in V/S, the aircraft captures
   automatically (ALT CAP) per the FMGC-b altitude-capture logic.
 
+### 6.13 Speedbrake / spoilers
+
+Verified against `Systems/a320-spoilers.xml` and
+`Systems/a320-cockpit.xml` (2026-12-14):
+
+- The lever is two properties: `/controls/flight/speedbrake` (the axis,
+  0..1) and `/controls/flight/speedbrake-arm` (the ARM latch). The 3D
+  lever animation *reads* both, so MCP writes drive the visible lever.
+  **fpctl has no speedbrake control — the MCP tool is the only
+  hands-free way to work the lever.**
+- The ARM latch self-cancels once the lever passes 0.1
+  (`auto-speedbrake-arm` switch): extending past the detent disarms,
+  exactly like the real spring-loaded lever. `set_speedbrake` writes
+  the lever before the latch for this reason.
+- Lever geometry (`spoilers/lever-input` table): below 0.10 stowed,
+  0.45–0.55 the half plateau, 0.90+ full. The tool's detents: down 0.0,
+  arm 0.0 + latch, half 0.5, full 1.0.
+- Auto ground-spoiler deployment (`spoilers/auto-speedbrake`): with ARM
+  set, deploys fully when both thrust levers are idle AND both main gear
+  are compressed AND groundspeed ≥ 72 kt; partial lift-dump (0.2 ≈ 10°)
+  on one main gear; **resets to zero when either thrust lever leaves
+  idle or ARM drops**. When ARM is set, `lever-cmd` follows the
+  auto-deploy logic instead of the lever position.
+- Flight deflection is clipped by `spoilers/max-spoiler` to 0.4 while
+  airborne with FBW enabled (1.0 on the ground); main command surfaces
+  at `/systems/fbw/spoiler-output`.
+- `/systems/fadec/control-{1,2}/detent` is 0 at thrust idle.
+
 ### 6.11 Gear
 
 Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
@@ -608,6 +636,7 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 | `set_autopilot` | `(ap1, ap2, athr, fd1, fd2)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
 | `set_vertical_speed` | `(fpm)` | Switches the display out of TRK/FPA if needed (TRKFPA), engages via `VSPull`, writes the knob-rounded target, replicates the `vs-fcu-display` window format; verified on input and engaged output; airborne-only; pause-aware. |
 | `set_fpa` | `(degrees)` | Switches the display to TRK/FPA if needed, engages via `VSPull`, writes the 0.1°-rounded target clamped ±9.9; verified; airborne-only; pause-aware. |
+| `set_speedbrake` | `(position)` | down/arm/half/full: writes the lever axis and ARM latch in the aircraft's required order (latch cancels past 0.1); settle-verifies the derived lever mapping; pause-aware; reports deployment. fpctl has no speedbrake control. |
 | `set_baro` | `(std, inhg, hpa)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. |
 | `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
 | `set_autobrake` | `(mode)` | `systems.Autobrake.arm_autobrake` + mode verification; LO/MED airborne-only, MAX = ground RTO (below 40 kt) — preconditions in the error. |
@@ -656,9 +685,9 @@ preconditions, side effects, and failure modes.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
   `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
   `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_baro`, `set_course`,
-  `set_autobrake`, `set_parking_brake`.
+  `set_autobrake`, `set_parking_brake`, `set_speedbrake`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation and pause
-  semantics) and `tests/test_fg_pm.py` (62 tests, plain asyncio runner —
+  semantics) and `tests/test_fg_pm.py` (69 tests, plain asyncio runner —
   see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
@@ -871,7 +900,7 @@ after every change:
   Mock precondition knobs (`/mock/wp-valid`, `/mock/crz-set`,
   `/mock/cost-index-set`, `/mock/fbw-ok`) let tests exercise failure
   paths.
-- `tests/test_fg_pm.py` — 62 tests over all 16 tools: happy paths, every
+- `tests/test_fg_pm.py` — 69 tests over all 17 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   and the unreachable-FlightGear error. Plain asyncio runner; stdlib mock;
@@ -1122,6 +1151,18 @@ Ordered by value and risk:
   fidelity improved in step: initial lat/vert are 9 at the gate and the
   output lat/vert derivations honor the airborne gate (matching the live
   ground observations). Suite now 62 tests.
+- **2026-12-14** — Added `set_speedbrake` (tool 17, at Bob's request
+  ahead of the navdb/event tools): lever DOWN/ARM/HALF/FULL over the
+  two-property model (`speedbrake` axis + `speedbrake-arm` latch, which
+  self-cancels past 0.1 — so the tool writes the lever before the
+  latch). Verified against `Systems/a320-spoilers.xml`: auto
+  ground-spoiler deployment on touchdown (idle thrust + both mains +
+  ≥72 kt), partial lift-dump on one main, thrust-application retraction,
+  and the in-flight 0.4 deflection clip. The situation block now
+  reports lever/ARM/deployment. Motivation: fpctl has no speedbrake
+  control, making this the only hands-free path — and "speedbrake
+  armed" is a landing-checklist item the PM owns. Mock models the full
+  spoiler switch chain; suite now 69 tests.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

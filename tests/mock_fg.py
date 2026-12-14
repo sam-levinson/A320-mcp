@@ -60,6 +60,13 @@ class MockFG:
         "/instrumentation/altimeter[0]/setting-hpa",
         "/instrumentation/altimeter[6]/setting-hpa",
         "/sim/gui/dialogs/radios/transponder-mode",
+        "/fdm/jsbsim/spoilers/lever-input",
+        "/fdm/jsbsim/spoilers/main-gear-or",
+        "/fdm/jsbsim/spoilers/main-gear-and",
+        "/fdm/jsbsim/spoilers/auto-speedbrake",
+        "/fdm/jsbsim/spoilers/lever-cmd",
+        "/fdm/jsbsim/spoilers/max-spoiler",
+        "/systems/fbw/spoiler-output",
     ]
 
     def __init__(self) -> None:
@@ -69,6 +76,7 @@ class MockFG:
         self._thread = None
         self._flaps_input_last = 0
         self._one_f_enable = 0
+        self._auto_sb = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -183,6 +191,14 @@ class MockFG:
             "/controls/autobrake/decel-rate": 0.0,
             "/controls/gear/brake-parking": False,
             "/velocities/groundspeed-kt": 0.0,
+            # Speedbrake / spoilers (a320-spoilers.xml)
+            "/controls/flight/speedbrake": 0.0,
+            "/controls/flight/speedbrake-arm": False,
+            "/systems/fadec/control-1/detent": 1,
+            "/systems/fadec/control-2/detent": 1,
+            "/systems/fbw/fmgc/enabled": True,
+            "/fdm/jsbsim/gear/unit[1]/WOW": True,
+            "/fdm/jsbsim/gear/unit[2]/WOW": True,
             # Mock precondition knobs (not real aircraft properties)
             "/mock/wp-valid": True,
             "/mock/crz-set": True,
@@ -192,6 +208,7 @@ class MockFG:
         self._derived_cache = {}
         self._flaps_input_last = 0
         self._one_f_enable = 0
+        self._auto_sb = 0.0
         self._derive_all()
 
     # -- test-side helpers --------------------------------------------------
@@ -326,6 +343,68 @@ class MockFG:
             if wow and knob in (4, 5):
                 return "GROUND"
             return GUI_MODES[knob]
+
+        if path.startswith("/fdm/jsbsim/spoilers/"):
+            name = path.rsplit("/", 1)[1]
+            lever = float(p["/controls/flight/speedbrake"])
+            fixed = round(lever, 4)
+            # The auto-speedbrake-arm switch: the ARM latch cancels once
+            # the lever passes 0.1 (the "pull past the detent" motion).
+            eff_arm = bool(p["/controls/flight/speedbrake-arm"]) and fixed < 0.1
+            or_wow = bool(p["/fdm/jsbsim/gear/unit[1]/WOW"]) or bool(
+                p["/fdm/jsbsim/gear/unit[2]/WOW"]
+            )
+            and_wow = bool(p["/fdm/jsbsim/gear/unit[1]/WOW"]) and bool(
+                p["/fdm/jsbsim/gear/unit[2]/WOW"]
+            )
+            gs = float(p["/velocities/groundspeed-kt"])
+            det1 = int(p["/systems/fadec/control-1/detent"])
+            det2 = int(p["/systems/fadec/control-2/detent"])
+
+            if name == "lever-input":
+                # The a320-spoilers.xml lever table: <0.1 stowed,
+                # 0.45-0.55 the half plateau, >=0.9 full.
+                if fixed <= 0.10:
+                    return 0.0
+                if fixed < 0.45:
+                    return (fixed - 0.10) / 0.35 * 0.5
+                if fixed <= 0.55:
+                    return 0.5
+                if fixed < 0.90:
+                    return 0.5 + (fixed - 0.55) / 0.35 * 0.5
+                return 1.0
+            if name == "main-gear-or":
+                return 1 if or_wow else 0
+            if name == "main-gear-and":
+                return 1 if and_wow else 0
+            if name == "auto-speedbrake":
+                # The latching auto-deploy switch: reset on thrust or
+                # disarm; EXT on both mains; PLD (0.2) on one main.
+                if det1 != 0 or det2 != 0 or not eff_arm:
+                    self._auto_sb = 0.0
+                elif det1 == 0 and det2 == 0 and and_wow and gs >= 72:
+                    self._auto_sb = 1.0
+                elif det1 == 0 and det2 == 0 and or_wow and gs >= 72:
+                    self._auto_sb = 0.2
+                return self._auto_sb
+            if name == "lever-cmd":
+                if eff_arm:
+                    return self._compute("/fdm/jsbsim/spoilers/auto-speedbrake")
+                return self._compute("/fdm/jsbsim/spoilers/lever-input")
+            if name == "max-spoiler":
+                if not or_wow and bool(p["/systems/fbw/fmgc/enabled"]):
+                    return 0.4
+                return 1.0
+
+        if path == "/systems/fbw/spoiler-output":
+            lever_cmd = self._compute("/fdm/jsbsim/spoilers/lever-cmd")
+            # main-cmd table: 0 -> 0, 0.5 -> 0.625, 1.0 -> 1.0
+            if lever_cmd <= 0.5:
+                main_cmd = lever_cmd * 1.25
+            else:
+                main_cmd = 0.625 + (lever_cmd - 0.5) / 0.5 * 0.375
+            max_sp = self._compute("/fdm/jsbsim/spoilers/max-spoiler")
+            return max(0.0, min(main_cmd, max_sp))
 
         raise ValueError(f"mock: unknown derived path {path}")
 

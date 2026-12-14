@@ -441,7 +441,7 @@ async def get_state() -> dict[str, Any]:
       situation -- fuel (per tank and total), barometric references in
                   inHg and hPa with the per-side EFIS display unit, QNH
                   (both units), wind, route distance remaining, parking
-                  brake
+                  brake, speedbrake lever and ARM state
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
@@ -1304,6 +1304,103 @@ async def set_fpa(degrees: float) -> dict[str, Any]:
     return {"fcu": await _fcu_snapshot()}
 
 
+SPEEDBRAKE_LEVER = {
+    # (lever axis value, ARM latch) — verified against the switch chain in
+    # Systems/a320-spoilers.xml: the ARM latch self-cancels once the lever
+    # passes 0.1, so "arm" requires the lever stowed first; "half"/"full"
+    # positions cancel the latch exactly like pulling past the detent.
+    "down": (0.0, False),
+    "arm": (0.0, True),
+    "half": (0.5, False),
+    "full": (1.0, False),
+}
+
+SPEEDBRAKE_EXPECTED_INPUT = {"down": 0.0, "arm": 0.0, "half": 0.5, "full": 1.0}
+
+SPEEDBRAKE_PATHS = {
+    "lever": "/controls/flight/speedbrake",
+    "armed": "/controls/flight/speedbrake-arm",
+    "lever_input": "/fdm/jsbsim/spoilers/lever-input",
+    "lever_cmd": "/fdm/jsbsim/spoilers/lever-cmd",
+    "auto_deployed": "/fdm/jsbsim/spoilers/auto-speedbrake",
+    "deployment": "/systems/fbw/spoiler-output",
+}
+
+
+async def _speedbrake_snapshot() -> dict[str, Any]:
+    """Lever, ARM latch, and the derived spoiler deployment state."""
+    raw = await FG.get_many(SPEEDBRAKE_PATHS)
+    return {
+        "lever": raw.get("lever"),
+        "armed": bool(raw.get("armed")),
+        "lever_input": raw.get("lever_input"),
+        "lever_cmd": raw.get("lever_cmd"),
+        "auto_deployed": raw.get("auto_deployed"),
+        "deployment": raw.get("deployment"),
+    }
+
+
+@mcp.tool
+async def set_speedbrake(
+    position: Literal["down", "arm", "half", "full"],
+) -> dict[str, Any]:
+    """Set the speedbrake (spoiler) lever (PM action on the PF's command).
+
+    Args:
+        position: "down" stows the lever and disarms; "arm" arms the
+            ground spoilers for landing; "half" and "full" extend the
+            flight speedbrakes.
+
+    With ARM set, the ground spoilers deploy automatically at touchdown
+    (both thrust levers at idle, both main gear compressed, groundspeed
+    at least 72 kt) and stow again when thrust is applied. Extending the
+    lever cancels ARM, exactly like pulling the real lever past the
+    detent. In flight the aircraft limits surface deflection on its own.
+    The fpctl hardware has no speedbrake control, so this tool is the
+    only hands-free way to work it.
+    """
+    if position not in SPEEDBRAKE_LEVER:
+        raise ToolError(
+            'speedbrake position must be "down", "arm", "half", or "full"'
+        )
+
+    lever, armed = SPEEDBRAKE_LEVER[position]
+    # The ARM latch only holds with the lever stowed (< 0.1): the
+    # aircraft's own switch cancels it otherwise, so order matters.
+    await FG.set("/controls/flight/speedbrake", lever)
+    await FG.set("/controls/flight/speedbrake-arm", armed)
+
+    snap = await _speedbrake_snapshot()
+    expected_input = SPEEDBRAKE_EXPECTED_INPUT[position]
+
+    def ok(s: dict[str, Any]) -> bool:
+        return (
+            s["lever_input"] == expected_input
+            and s["armed"] == armed
+        )
+
+    if not ok(snap):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the speedbrake lever latched, but "
+                "the FCS spoiler rules are frozen. Deployment will settle "
+                "when the sim is unpaused."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _speedbrake_snapshot()
+            if ok(snap):
+                break
+        else:
+            raise ToolError(
+                "speedbrake selection did not settle "
+                f"(lever={snap['lever']!r}, armed={snap['armed']!r}, "
+                f"lever_input={snap['lever_input']!r}). "
+                "Is the A320-family aircraft loaded and its FCS rules running?"
+            )
+    return {"speedbrake": snap}
+
+
 BARO_MAIN = "/instrumentation/altimeter[0]"
 BARO_IESI = "/instrumentation/altimeter[6]"
 
@@ -1576,6 +1673,10 @@ SITUATION_PATHS = {
     "wind_speed_kt": "/environment/wind-speed-kt",
     "distance_remaining_nm": "/autopilot/route-manager/distance-remaining-nm",
     "parking_brake": "/controls/gear/brake-parking",
+    "speedbrake_lever": "/controls/flight/speedbrake",
+    "speedbrake_armed": "/controls/flight/speedbrake-arm",
+    "speedbrake_lever_input": "/fdm/jsbsim/spoilers/lever-input",
+    "speedbrake_deployment": "/systems/fbw/spoiler-output",
 }
 
 
@@ -1615,6 +1716,12 @@ async def _situation_snapshot() -> dict[str, Any]:
         "wind": {"from_deg": raw["wind_from_deg"], "speed_kt": raw["wind_speed_kt"]},
         "route": {"distance_remaining_nm": raw["distance_remaining_nm"]},
         "parking_brake": bool(raw["parking_brake"]),
+        "speedbrake": {
+            "lever": raw["speedbrake_lever"],
+            "armed": bool(raw["speedbrake_armed"]),
+            "lever_input": raw["speedbrake_lever_input"],
+            "deployment": raw["speedbrake_deployment"],
+        },
     }
 
 
