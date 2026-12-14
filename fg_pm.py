@@ -1536,9 +1536,9 @@ async def set_baro(
     )
     calls = []
     if not read["main_std"]:
-        calls.append("toggleSTD();")
+        calls.append("core.toggleSTD();")
     if not read["iesi_std"]:
-        calls.append("toggleSTDIESI();")
+        calls.append("core.toggleSTDIESI();")
     if calls:
         await FG.nasal(" ".join(calls))
 

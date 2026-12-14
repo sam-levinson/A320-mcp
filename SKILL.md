@@ -500,10 +500,12 @@ standby (IESI) `/instrumentation/altimeter[6]/...`. **FlightGear core ties
 Instrumentation/altimeter.cxx`: both properties bind to `_settingInHg`,
 converted on read) — writing either updates both, so the MCP writes
 `setting-inhg` and reads `setting-hpa` for a panel-exact hPa. STD
-toggling lives in global `toggleSTD()`/`toggleSTDIESI()` (buttons.nas)
-with oldqnh save/restore; direct QNH writes should clear both `std`
-flags and keep the references in agreement (oldqnh self-heals on the
-next toggle). Per-side EFIS display units:
+toggling lives in `core.toggleSTD()`/`core.toggleSTDIESI()` (buttons.nas
+loads into the `<core>` Nasal module — the `core.` prefix is required
+from `/run.cgi`; found live by the flash test PM, 2026-12-14) with
+oldqnh save/restore; direct QNH writes should clear both `std` flags
+and keep the references in agreement (oldqnh self-heals on the next
+toggle). Per-side EFIS display units:
 `/instrumentation/altimeter/inhg-left` and `inhg-right` — 0 shows hPa,
 otherwise inHg (per PFD.nas); `get_state` reports both as
 `unit_left`/`unit_right`.
@@ -977,6 +979,20 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Nasal namespace prefixes matter for `/run.cgi`.** Aircraft Nasal
+  files load into named modules — `<core>`, `<fcu>`, `<fmgc>`, `<atc>`,
+  `<systems>` in A320-main.xml — and each module tag becomes a global
+  Nasal hash. `var`-declared functions are members of that hash, not
+  globals. A call like `toggleSTD()` from `/run.cgi` (which runs in
+  global scope) silently fails; it must be `core.toggleSTD()` because
+  buttons.nas loads into the `<core>` module. Found live by the flash
+  test PM (Gemini-3.8-flash) on 2026-12-14 after `set_baro(std=True)`
+  failed. The mock now rejects un-namespaced calls and returns a 500
+  with the statement name. When adding a new Nasal call, verify the
+  module tag in A320-main.xml and prefix accordingly. Live-verified
+  prefixes: `fcu.FCUController.*`, `fmgc.*`, `atc.*`, `controls.*`
+  (FG built-in), `systems.*` (same pattern, not yet live-tested),
+  `core.*`.
 - **Pause freezes the FDM, not the API.** While paused, FlightGear still
   services HTTP/telnet and executes Nasal, but JSBSim FCS property rules
   and actuators are frozen. Property writes and `/run.cgi` commands land
@@ -1191,6 +1207,17 @@ Ordered by value and risk:
   CLB/DES has full code (managedClb/managedDes/armClb/armDes). ALT CAP
   within 250 ft of the window. Direction automatic from altDiff. Suite
   now 76 tests.
+- **2026-12-14** — Nasal namespace bug found live by the flash test PM
+  (Gemini-3.8-flash), the two-model workflow's first catch:
+  `toggleSTD()`/`toggleSTDIESI()` in buttons.nas load into the `<core>`
+  Nasal module, requiring `core.` prefixes when called via `/run.cgi`.
+  Root cause: each XML module tag in A320-main.xml becomes a global
+  Nasal hash; `var`-declared functions are members of that hash, not
+  globals. Flash diagnosed, fixed (`core.toggleSTD()`), and verified
+  76/76. GLM audited all other nasal calls (all correct), tightened the
+  mock to reject un-namespaced calls (500 with the statement name — the
+  existing `test_set_baro_std` is now the regression test), and
+  documented the namespace mechanism in §6.10 and §10.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

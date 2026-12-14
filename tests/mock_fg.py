@@ -464,7 +464,10 @@ class MockFG:
             p["/instrumentation/transponder/inputs/knob-mode"] = int(m.group(1))
             return
 
-        if stmt == "toggleSTD()":
+        if stmt == "core.toggleSTD()":
+            # Namespace-qualified: buttons.nas loads into the <core> Nasal
+            # module; the bare toggleSTD() is a namespace error that
+            # /run.cgi cannot see (found live by flash, 2026-12-14).
             std = "/instrumentation/altimeter[0]/std"
             setting = "/instrumentation/altimeter[0]/setting-inhg"
             old = "/instrumentation/altimeter[0]/oldqnh"
@@ -477,7 +480,7 @@ class MockFG:
                 p[std] = True
             return
 
-        if stmt == "toggleSTDIESI()":
+        if stmt == "core.toggleSTDIESI()":
             std = "/instrumentation/altimeter[6]/std"
             setting = "/instrumentation/altimeter[6]/setting-inhg"
             old = "/instrumentation/altimeter[6]/oldqnh"
@@ -709,7 +712,12 @@ class MockFG:
                     if query.get("value", [""])[0] != "nasal":
                         return self._send(501, "bad command", "text/plain")
                     script = body["children"][0]["value"]
-                    mock.run_nasal(script)
+                    try:
+                        mock.run_nasal(script)
+                    except ValueError as exc:
+                        # Unsupported/mistyped nasal: fail loudly with the
+                        # statement name, like a real namespace error would
+                        return self._send(500, str(exc), "text/plain")
                     return self._send(200, "ok.", "text/plain")
 
                 return self._send(404, "{}")
