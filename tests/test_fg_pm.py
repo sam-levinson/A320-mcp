@@ -84,7 +84,10 @@ async def test_get_state_shape(mock):
     assert sit["route"]["distance_remaining_nm"] == 42.0
     assert sit["parking_brake"] is False
     assert s["fcu"]["speed"]["mode"] == "managed"
-    assert s["fcu"]["heading"]["lat_engaged_label"] == "NAV"
+    # On the ground the aircraft forces lat/vert modes to 9 (none) —
+    # verified live at the gate on 2026-12-10.
+    assert s["fcu"]["heading"]["lat_engaged_label"] == "OFF"
+    assert s["fcu"]["vertical"]["vert_engaged_label"] == "OFF"
     assert s["radios"]["com1_mhz"] == 118.5
     assert s["radios"]["transponder_mode"] == "STANDBY"
 
@@ -545,6 +548,88 @@ async def test_set_parking_brake_airborne_challenge(mock):
 
 
 # ---------------------------------------------------------------------------
+# set_vertical_speed / set_fpa
+# ---------------------------------------------------------------------------
+
+
+async def test_set_vs_engages_and_targets(mock):
+    airborne(mock)
+    r = await fg_pm.set_vertical_speed(fpm=-700)
+    v = r["fcu"]["vertical"]
+    assert v["mode"] == 1
+    assert v["vert_engaged"] == 1
+    assert v["vert_engaged_label"] == "VS"
+    assert v["vs_fpm"] == -700
+    # The FCU window string, exactly as VSAdjust formats it
+    assert v["display_string"] == "-07"
+    assert r["fcu"]["heading"]["trk_fpa"] is False
+
+
+async def test_set_vs_switches_display_from_fpa(mock):
+    airborne(mock)
+    mock.set_prop("/it-autoflight/custom/trk-fpa", True)
+    r = await fg_pm.set_vertical_speed(fpm=500)
+    assert r["fcu"]["heading"]["trk_fpa"] is False
+    assert r["fcu"]["vertical"]["mode"] == 1
+    assert r["fcu"]["vertical"]["display_string"] == "+05"
+
+
+async def test_set_vs_clamps_and_rounds_like_the_knob(mock):
+    airborne(mock)
+    r = await fg_pm.set_vertical_speed(fpm=-9000)
+    assert r["fcu"]["vertical"]["vs_fpm"] == -6000
+    r = await fg_pm.set_vertical_speed(fpm=333)
+    assert r["fcu"]["vertical"]["vs_fpm"] == 300
+
+
+async def test_set_vs_refused_on_ground(mock):
+    await expect_tool_error(
+        fg_pm.set_vertical_speed(fpm=-700), "Unable while weight-on-wheels"
+    )
+
+
+async def test_set_vs_paused_is_queued(mock):
+    airborne(mock)
+    mock.set_prop("/sim/freeze/master", True)
+    await expect_tool_error(fg_pm.set_vertical_speed(fpm=-700), "paused")
+    # The mode latched in the input; the engaged state stayed frozen
+    assert mock.get_prop("/it-autoflight/input/vert") == 1
+    assert mock.get_prop("/it-autoflight/output/vert") == 9
+
+
+async def test_set_fpa_engages_and_targets(mock):
+    airborne(mock)
+    r = await fg_pm.set_fpa(degrees=-3.0)
+    v = r["fcu"]["vertical"]
+    assert v["mode"] == 5
+    assert v["vert_engaged"] == 5
+    assert v["vert_engaged_label"] == "FPA"
+    assert abs(v["fpa_deg"] + 3.0) < 0.05
+    assert r["fcu"]["heading"]["trk_fpa"] is True
+
+
+async def test_set_fpa_switches_display_from_vs(mock):
+    airborne(mock)
+    r = await fg_pm.set_fpa(degrees=-2.5)
+    assert r["fcu"]["heading"]["trk_fpa"] is True
+    assert r["fcu"]["vertical"]["mode"] == 5
+
+
+async def test_set_fpa_clamps_and_rounds_like_the_knob(mock):
+    airborne(mock)
+    r = await fg_pm.set_fpa(degrees=12.0)
+    assert abs(r["fcu"]["vertical"]["fpa_deg"] - 9.9) < 0.05
+    r = await fg_pm.set_fpa(degrees=3.14)
+    assert abs(r["fcu"]["vertical"]["fpa_deg"] - 3.1) < 0.05
+
+
+async def test_set_fpa_refused_on_ground(mock):
+    await expect_tool_error(
+        fg_pm.set_fpa(degrees=-3.0), "Unable while weight-on-wheels"
+    )
+
+
+# ---------------------------------------------------------------------------
 # FgLink itself
 # ---------------------------------------------------------------------------
 
@@ -617,6 +702,15 @@ TESTS = [
     test_set_autobrake_off,
     test_set_parking_brake,
     test_set_parking_brake_airborne_challenge,
+    test_set_vs_engages_and_targets,
+    test_set_vs_switches_display_from_fpa,
+    test_set_vs_clamps_and_rounds_like_the_knob,
+    test_set_vs_refused_on_ground,
+    test_set_vs_paused_is_queued,
+    test_set_fpa_engages_and_targets,
+    test_set_fpa_switches_display_from_vs,
+    test_set_fpa_clamps_and_rounds_like_the_knob,
+    test_set_fpa_refused_on_ground,
     test_unreachable_flightgear_error,
 ]
 

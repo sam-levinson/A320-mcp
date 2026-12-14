@@ -355,6 +355,7 @@ async def _fcu_snapshot() -> dict[str, Any]:
             "vert_engaged_label": VERT_MODE_LABELS.get(vert_engaged, str(vert_engaged)),
             "vs_fpm": inputs.get("vs"),
             "fpa_deg": inputs.get("fpa"),
+            "display_string": outputs.get("vs-fcu-display"),
         },
         "autopilot": {
             "ap1": outputs.get("ap1"),
@@ -401,6 +402,25 @@ async def _sim_paused() -> bool:
     the pause-trap pitfall in SKILL.md (verified live 2026-12-10).
     """
     return bool(await FG.value("/sim/freeze/master"))
+
+
+async def _require_airborne(reason: str) -> None:
+    """Fail with a useful message for modes the aircraft blocks on ground.
+
+    The input/vert and input/lat listeners force their modes to 9 (none)
+    while weight-on-wheels — verified in FMGC-b.nas and live at the gate.
+    """
+    if await FG.value("/fdm/jsbsim/position/wow"):
+        raise ToolError(f"Unable while weight-on-wheels: {reason}")
+
+
+def _vs_display_string(fpm: int) -> str:
+    """Format the FCU V/S window exactly like the aircraft's VSAdjust.
+
+    Nasal: left(sprintf("%+05.0f", vs), 3) — three characters showing
+    hundreds of fpm: "+00" for 0, "-07" for -700, "+60" for 6000.
+    """
+    return f"{fpm:+05.0f}"[:3]
 
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1180,128 @@ async def set_autopilot(
                 "requires no air-data reject."
             )
     return {"fcu": snap}
+
+
+async def _engage_vertical_mode(mode: int, label: str) -> dict[str, Any]:
+    """Verify the FCU settled into the given vertical mode after VSPull.
+
+    Returns the settled FCU snapshot; raises the pause-aware or
+    did-not-settle error otherwise. Mode 1 = V/S, 5 = FPA (FCU.nas).
+    """
+    snap = await _fcu_snapshot()
+
+    def ok(s: dict[str, Any]) -> bool:
+        return (
+            s["vertical"]["mode"] == mode
+            and s["vertical"]["vert_engaged"] == mode
+        )
+
+    if not ok(snap):
+        if await _sim_paused():
+            raise ToolError(
+                "Simulation is paused: the vertical-mode selection "
+                "latched, but the FMGC engaged state only settles when "
+                "the sim is unpaused. Treat this as a queued action."
+            )
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            snap = await _fcu_snapshot()
+            if ok(snap):
+                break
+        else:
+            raise ToolError(
+                f"could not engage {label} "
+                f"(mode={snap['vertical']['mode']!r}, "
+                f"engaged={snap['vertical']['vert_engaged']!r}). "
+                "Are the FD or AP engaged and the aircraft airborne?"
+            )
+    return snap
+
+
+@mcp.tool
+async def set_vertical_speed(fpm: int) -> dict[str, Any]:
+    """Engage V/S guidance and set the target rate (PM action).
+
+    Args:
+        fpm: Target rate in feet per minute, -6000 to +6000, rounded to
+            the nearest 100 like the FCU knob.
+
+    V/S engages only while airborne — the aircraft's input/vert listener
+    forces the vertical mode to none on the ground. The tool switches the
+    FCU display out of TRK/FPA if needed (the TRKFPA button), pulls the
+    knob to engage (VSPull), writes the target, and updates the FCU
+    window string with the same format VSAdjust uses. Approaching the
+    FCU altitude, the aircraft captures automatically (ALT CAP).
+    """
+    await _require_fcu()
+    await _require_airborne(
+        "V/S engages only while airborne (the aircraft forces the "
+        "vertical mode to none on the ground)."
+    )
+
+    target = max(-6000, min(6000, int(round(fpm / 100.0)) * 100))
+
+    if await FG.value("/it-autoflight/custom/trk-fpa"):
+        await FG.nasal("fcu.FCUController.TRKFPA();")
+        if await FG.value("/it-autoflight/custom/trk-fpa"):
+            raise ToolError("could not switch the FCU display out of TRK/FPA")
+
+    await FG.nasal("fcu.FCUController.VSPull();")
+    await _engage_vertical_mode(1, "V/S")
+
+    await FG.set("/it-autoflight/input/vs", target)
+    # Direct writes bypass VSAdjust's display bookkeeping; keep the FCU
+    # window honest with the exact format the aircraft itself uses.
+    await FG.set(
+        "/it-autoflight/output/vs-fcu-display", _vs_display_string(target)
+    )
+
+    actual = _as_float(
+        await FG.value("/it-autoflight/input/vs"), "vertical speed"
+    )
+    if actual != target:
+        raise ToolError(
+            f"vertical speed target did not take: wanted {target}, got {actual}"
+        )
+    return {"fcu": await _fcu_snapshot()}
+
+
+@mcp.tool
+async def set_fpa(degrees: float) -> dict[str, Any]:
+    """Engage FPA guidance and set the target flight path angle (PM action).
+
+    Args:
+        degrees: Target flight path angle in degrees, -9.9 to +9.9,
+            rounded to 0.1 like the FCU knob.
+
+    FPA engages only while airborne. The tool switches the FCU display
+    to TRK/FPA if needed (the TRKFPA button), pulls the knob to engage
+    (VSPull), and writes the target that the guidance and the fpctl
+    hardware both read.
+    """
+    await _require_fcu()
+    await _require_airborne(
+        "FPA engages only while airborne (the aircraft forces the "
+        "vertical mode to none on the ground)."
+    )
+
+    target = round(float(degrees), 1)
+    target = max(-9.9, min(9.9, target))
+
+    if not await FG.value("/it-autoflight/custom/trk-fpa"):
+        await FG.nasal("fcu.FCUController.TRKFPA();")
+        if not await FG.value("/it-autoflight/custom/trk-fpa"):
+            raise ToolError("could not switch the FCU display to TRK/FPA")
+
+    await FG.nasal("fcu.FCUController.VSPull();")
+    await _engage_vertical_mode(5, "FPA")
+
+    await FG.set("/it-autoflight/input/fpa", target)
+
+    actual = _as_float(await FG.value("/it-autoflight/input/fpa"), "FPA")
+    if abs(actual - target) > 0.05:
+        raise ToolError(f"FPA target did not take: wanted {target}, got {actual}")
+    return {"fcu": await _fcu_snapshot()}
 
 
 BARO_MAIN = "/instrumentation/altimeter[0]"

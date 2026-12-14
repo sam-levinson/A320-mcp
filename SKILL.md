@@ -57,7 +57,7 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 
 | Path | Role | Current state (2026-12-10) |
 | --- | --- | --- |
-| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 14 tools including the approach package; situation block; permanent `tests/` suite |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | Branch `approach-package`; 16 tools including VS/FPA; situation block; permanent `tests/` suite |
 | `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
 | `~/swapdisk/fpctl` | Bob's ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `c2bb952`, clean, current with upstream `main`; `fgfs/Protocol/fpctl.xml` matches the deployed file (fields 17/18 = `kts-display`/`mach-display`, field 21 = ALT managed dot) |
 
@@ -527,6 +527,34 @@ return nothing — use the consumables paths).
 
 **Parking brake**: `/controls/gear/brake-parking`.
 
+### 6.12 V/S and FPA
+
+Verified against `Nasal/FMGC/FCU.nas` (VSPush/VSPull/VSAdjust/TRKFPA,
+2026-12-14):
+
+- `VSPull()` engages the selected vertical mode — `input/vert = 5` (FPA)
+  when `custom/trk-fpa` is set, `1` (V/S) otherwise — and preserves the
+  existing target. `VSPush()` additionally zeroes the target (`vs=0` /
+  `fpa=0`) and writes the window display.
+- `VSAdjust(d)` steps ±100/±1000 fpm in V/S (clamped −6000..+6000) and
+  ±0.1/±1.0° in FPA (clamped ±9.9), and calls `VSPull()` when the
+  engaged mode mismatches `trk-fpa`.
+- The FCU V/S window string lives at `/it-autoflight/output/
+  vs-fcu-display` as `left(sprintf("%+05.0f", vs), 3)` — three
+  characters in hundreds of fpm: "+00" for 0, "-07" for −700, "+60" for
+  6000. Direct writes to `input/vs` do NOT update it; the MCP's
+  `set_vertical_speed` replicates the format after writing the target.
+- `TRKFPA()` toggles the display mode via `ITAF.toggleTrkFpa()`.
+- The `input/vert` listener forces the mode to 9 (none) while
+  weight-on-wheels: **V/S and FPA engage only airborne**, like LOC and
+  APPR arming. The MCP tools refuse up front with that explanation.
+- `ALTPush` sets `input/vert = 8` (CLB/DES — marked "He don't work yet
+  m8" in the source; unfinished upstream) and `ALTPull` sets 4 (FLCH).
+  Neither is exposed yet; a future "open descent" tool would use
+  `ALTPull`.
+- Approaching the FCU altitude in V/S, the aircraft captures
+  automatically (ALT CAP) per the FMGC-b altitude-capture logic.
+
 ### 6.11 Gear
 
 Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
@@ -578,6 +606,8 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 | `set_gear` | `(command)` | "up"/"down"; refuses UP while weight-on-wheels (the lever latch, as a PM challenge); calls the aircraft's latched `controls.gearDown`; verifies lever and command; reports legs and transit state; travel is async (~11 s to lock up, ~16 s to lock down, per-leg rates in §6.11). |
 | `press_fcu_button` | `(button)` | LOC/APPR/SPD-MACH/HDG-TRK via `FCUController`; before/after state comparison; airborne-required and paused cases raise with the source-verified reasons; unit toggles verify the flip. EXPED/METRIC excluded (§6.10). |
 | `set_autopilot` | `(ap1, ap2, athr, fd1, fd2)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
+| `set_vertical_speed` | `(fpm)` | Switches the display out of TRK/FPA if needed (TRKFPA), engages via `VSPull`, writes the knob-rounded target, replicates the `vs-fcu-display` window format; verified on input and engaged output; airborne-only; pause-aware. |
+| `set_fpa` | `(degrees)` | Switches the display to TRK/FPA if needed, engages via `VSPull`, writes the 0.1°-rounded target clamped ±9.9; verified; airborne-only; pause-aware. |
 | `set_baro` | `(std, inhg, hpa)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. |
 | `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
 | `set_autobrake` | `(mode)` | `systems.Autobrake.arm_autobrake` + mode verification; LO/MED airborne-only, MAX = ground RTO (below 40 kt) — preconditions in the error. |
@@ -625,10 +655,10 @@ preconditions, side effects, and failure modes.
   `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
   `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
-  `set_autopilot`, `set_baro`, `set_course`, `set_autobrake`,
-  `set_parking_brake`.
+  `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_baro`, `set_course`,
+  `set_autobrake`, `set_parking_brake`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation and pause
-  semantics) and `tests/test_fg_pm.py` (53 tests, plain asyncio runner —
+  semantics) and `tests/test_fg_pm.py` (62 tests, plain asyncio runner —
   see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
@@ -841,7 +871,7 @@ after every change:
   Mock precondition knobs (`/mock/wp-valid`, `/mock/crz-set`,
   `/mock/cost-index-set`, `/mock/fbw-ok`) let tests exercise failure
   paths.
-- `tests/test_fg_pm.py` — 53 tests over all 14 tools: happy paths, every
+- `tests/test_fg_pm.py` — 62 tests over all 16 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   and the unreachable-FlightGear error. Plain asyncio runner; stdlib mock;
@@ -951,17 +981,16 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
 
 Ordered by value and risk:
 
-1. `set_vertical_speed` / `set_fpa` — selected VS/FPA plus the descent-mode
-   gap the 2026-12-10 approach exposed (regaining a glidepath from above
-   needs a flyable descent; the PM currently has no vertical tool).
-2. `get_airport_info` wrapping the `/navdb` handler — frequencies, runways,
+1. `get_airport_info` wrapping the `/navdb` handler — frequencies, runways,
    ILS frequency and course (grammar already verified and documented in
    §5.1).
-3. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
+2. `get_changes(since)` via HTTP `/PropertyListener` or telnet `subscribe`, for
    event-driven PM callouts without polling.
-4. Checklist tools backed by `A32X-Checklists.xml`.
-5. A small MCDU toolset: text/property-based baseline per §6.8; the
+3. Checklist tools backed by `A32X-Checklists.xml`.
+4. A small MCDU toolset: text/property-based baseline per §6.8; the
    multimodal test PM may additionally use screenshots (§8.6).
+5. An "open descent"/FLCH tool built on `ALTPull` (vert 4), if wanted —
+   see §6.12; the managed CLB/DES side (vert 8) is unfinished upstream.
 6. Human-priority/politeness: detect when the human is turning an FCU knob and
    have the PM back off. Use a `/pm/writing` marker plus a property-change
    listener to distinguish MCP writes from external changes.
@@ -1083,6 +1112,16 @@ Ordered by value and risk:
   Policy recorded in the file headers, README, and §9.1: tests stay
   current with every tool change — additions, improvements, and
   especially bug fixes.
+- **2026-12-14** — Added `set_vertical_speed` and `set_fpa` (tools 15–16,
+  the descent-mode gap from the 2026-12-10 approach): TRKFPA display
+  switching, `VSPull` engagement verified on input *and* engaged output,
+  knob-rounded targets, and the exact `vs-fcu-display` window format
+  replicated from VSAdjust. Both refuse on the ground (the input/vert
+  listener forces mode 9 on weight-on-wheels) and are pause-aware.
+  Verified against `FCU.nas`; semantics documented in §6.12. Mock
+  fidelity improved in step: initial lat/vert are 9 at the gate and the
+  output lat/vert derivations honor the airborne gate (matching the live
+  ground observations). Suite now 62 tests.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

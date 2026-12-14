@@ -105,9 +105,9 @@ class MockFG:
             "/it-autoflight/input/kts-preview": 250,
             "/it-autoflight/input/mach-preview": 0.78,
             "/it-autoflight/input/hdg": 280,
-            "/it-autoflight/input/lat": 1,
+            "/it-autoflight/input/lat": 9,
             "/it-autoflight/input/alt": 24000,
-            "/it-autoflight/input/vert": 1,
+            "/it-autoflight/input/vert": 9,
             "/it-autoflight/input/vs": 0,
             "/it-autoflight/input/fpa": 0.0,
             "/it-autoflight/input/ap1": False,
@@ -118,6 +118,7 @@ class MockFG:
             "/it-autoflight/custom/show-spd": False,
             "/it-autoflight/custom/show-hdg": False,
             "/it-autoflight/custom/trk-fpa": False,
+            "/it-autoflight/output/vs-fcu-display": "",
             # Flight
             "/gear/gear[0]/wow": True,
             "/gear/gear[0]/position-norm": 1.0,
@@ -281,9 +282,16 @@ class MockFG:
             if name in ("fd1", "fd2"):
                 return bool(p[f"/it-autoflight/input/{name}"])
             if name == "lat":
-                return int(p["/it-autoflight/input/lat"]) if fd_or_ap else 9
+                # The real input/lat listener: engage only airborne with
+                # FD/AP; on the ground it runs the arm path instead.
+                if not fd_or_ap or bool(p["/fdm/jsbsim/position/wow"]):
+                    return 9
+                return int(p["/it-autoflight/input/lat"])
             if name == "vert":
-                return int(p["/it-autoflight/input/vert"]) if fd_or_ap else 9
+                # Same listener shape for input/vert (FMGC-b.nas).
+                if not fd_or_ap or bool(p["/fdm/jsbsim/position/wow"]):
+                    return 9
+                return int(p["/it-autoflight/input/vert"])
             if name == "loc-arm":
                 lat = int(p["/it-autoflight/input/lat"])
                 vert = int(p["/it-autoflight/input/vert"])
@@ -411,6 +419,18 @@ class MockFG:
         elif fn == "TRKFPA":
             p["/it-autoflight/custom/trk-fpa"] = not bool(
                 p["/it-autoflight/custom/trk-fpa"]
+            )
+        elif fn == "VSPush":
+            if p["/it-autoflight/custom/trk-fpa"]:
+                p["/it-autoflight/input/vert"] = 5
+                p["/it-autoflight/input/fpa"] = 0.0
+            else:
+                p["/it-autoflight/input/vert"] = 1
+                p["/it-autoflight/input/vs"] = 0
+                p["/it-autoflight/output/vs-fcu-display"] = "+00"
+        elif fn == "VSPull":
+            p["/it-autoflight/input/vert"] = (
+                5 if p["/it-autoflight/custom/trk-fpa"] else 1
             )
         elif fn in ("LOCButton", "APPRButton"):
             self._appr_button(fn)

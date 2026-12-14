@@ -34,6 +34,8 @@ Implemented for the first ground test:
 | `set_gear` | Gear lever UP/DOWN; refuses UP while weight-on-wheels, like the real lever latch |
 | `press_fcu_button` | LOC, APPR, SPD/MACH, HDG/TRK — FCU toggles with no-op detection |
 | `set_autopilot` | AP1/AP2, A/THR, FD1/FD2 — verified on the engaged output state |
+| `set_vertical_speed` | Engage V/S and set the target rate (airborne only, knob-rounded) |
+| `set_fpa` | Engage FPA and set the target angle (airborne only, TRK/FPA handled) |
 | `set_baro` | QNH (inHg or hPa) or STD; main and standby in agreement |
 | `set_course` | LS1 / VOR1 / VOR2 selected course (the RAD NAV values) |
 | `set_autobrake` | OFF/LO/MED/MAX with the aircraft's arming preconditions enforced |
@@ -41,9 +43,9 @@ Implemented for the first ground test:
 
 Deliberately not implemented: the stick, thrust levers, rudder, and brakes —
 per Airbus CRM the thrust levers permanently belong to the PF. Also not yet:
-vertical speed/FPA and selected-descent tools, MCDU entry, and checklists.
-EXPED (not implemented by the aircraft) and METRIC ALT (canvas-only,
-unverifiable) are excluded from the FCU-button tool.
+MCDU entry and checklists. EXPED (not implemented by the aircraft) and
+METRIC ALT (canvas-only, unverifiable) are excluded from the FCU-button
+tool.
 
 ## Install
 
@@ -169,6 +171,9 @@ Notes:
   only while airborne (gear AGL ≥ 400 ft, per the FCUController source);
   test them in flight. `set_autobrake("lo"/"med")` is likewise
   airborne-only; `"max"` is the ground RTO mode (below 40 kt).
+  `set_vertical_speed` and `set_fpa` also refuse on the ground: the
+  aircraft's input/vert listener forces the vertical mode to none while
+  weight-on-wheels.
 - Managed speed needs a cruise speed and cost index in the FMGC. On a cold
   aircraft, use `mode="selected"`.
 - Managed heading needs an active flight plan with a valid TO waypoint, plus
