@@ -495,10 +495,18 @@ LOC/APPR buttons to the same `FCUController` calls as the MCP tool.
 truth is `/it-autoflight/output/{ap1,ap2,athr,fd1,fd2}` — not the inputs.
 
 **Baro**: main `/instrumentation/altimeter[0]/{setting-inhg,std,oldqnh}`,
-standby (IESI) `/instrumentation/altimeter[6]/...`. STD toggling lives in
-global `toggleSTD()`/`toggleSTDIESI()` (buttons.nas) with oldqnh
-save/restore; direct QNH writes should clear both `std` flags and keep
-the references in agreement (oldqnh self-heals on the next toggle).
+standby (IESI) `/instrumentation/altimeter[6]/...`. **FlightGear core ties
+`setting-inhg` and `setting-hpa` to one backing value** (`src/
+Instrumentation/altimeter.cxx`: both properties bind to `_settingInHg`,
+converted on read) — writing either updates both, so the MCP writes
+`setting-inhg` and reads `setting-hpa` for a panel-exact hPa. STD
+toggling lives in global `toggleSTD()`/`toggleSTDIESI()` (buttons.nas)
+with oldqnh save/restore; direct QNH writes should clear both `std`
+flags and keep the references in agreement (oldqnh self-heals on the
+next toggle). Per-side EFIS display units:
+`/instrumentation/altimeter/inhg-left` and `inhg-right` — 0 shows hPa,
+otherwise inHg (per PFD.nas); `get_state` reports both as
+`unit_left`/`unit_right`.
 
 **Courses**: LS1 = `/instrumentation/nav[0]/radials/selected-deg`, VOR1 =
 nav[2], VOR2 = nav[3] — the same nodes rmp.nas and the MCDU RAD NAV page
@@ -1044,6 +1052,15 @@ Ordered by value and risk:
   session (fast turns, multimodal, zero project history — the honest test
   of tool docstrings as UI). Documented in §8.6 and the environment
   snapshot.
+
+- **2026-12-14** — Baro readback in both units (Bob's suggestion after
+  flash-tested acceptance): `get_state`'s situation block and `set_baro`'s
+  readback now report inHg and hPa (hPa read from the core-maintained
+  `setting-hpa` alias, rounded like the PFD) plus the per-side EFIS
+  display units (`inhg-left`/`inhg-right`). Verified in FG core
+  (`altimeter.cxx`): `setting-inhg` and `setting-hpa` are two views of one
+  backing value, so `set_baro`'s inHg writes were already complete.
+  Documented in §6.10.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

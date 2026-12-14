@@ -418,8 +418,10 @@ async def get_state() -> dict[str, Any]:
                   attitude, flaps (lever, resolved configuration, surfaces),
                   gear (lever, command, leg positions), master
                   warning/caution
-      situation -- fuel (per tank and total), barometric references and STD
-                  state, QNH, wind, route distance remaining, parking brake
+      situation -- fuel (per tank and total), barometric references in
+                  inHg and hPa with the per-side EFIS display unit, QNH
+                  (both units), wind, route distance remaining, parking
+                  brake
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
@@ -1183,7 +1185,10 @@ async def set_baro(
             standby baros are set in agreement, and both STD flags are
             cleared for QNH settings.
 
-    Baro state is always visible in get_state (situation.baro).
+    The readback and get_state (situation.baro) report both units — inHg
+    raw and hPa rounded the way the PFD rounds — plus each side's EFIS
+    display unit, so the PM can read back in the local airspace
+    convention.
     """
     if std and (inhg is not None or hpa is not None):
         raise ToolError("provide either std=True or a QNH value, not both")
@@ -1245,21 +1250,43 @@ async def set_baro(
     return await _baro_readback()
 
 
+def _hpa_round(value: Any) -> int | None:
+    """Whole hPa, matching the PFD's own rounding of setting-hpa."""
+    if value is None:
+        return None
+    return int(round(_as_float(value, "baro hPa")))
+
+
+def _baro_unit_label(value: Any) -> str | None:
+    """EFIS BARO REF display unit per side: 0 = hPa, otherwise inHg."""
+    if value is None:
+        return None
+    return "hPa" if value == 0 else "inHg"
+
+
 async def _baro_readback() -> dict[str, Any]:
     read = await FG.get_many(
         {
             "main": f"{BARO_MAIN}/setting-inhg",
+            "main_hpa": f"{BARO_MAIN}/setting-hpa",
             "main_std": f"{BARO_MAIN}/std",
             "iesi": f"{BARO_IESI}/setting-inhg",
+            "iesi_hpa": f"{BARO_IESI}/setting-hpa",
             "iesi_std": f"{BARO_IESI}/std",
+            "unit_left": "/instrumentation/altimeter/inhg-left",
+            "unit_right": "/instrumentation/altimeter/inhg-right",
         }
     )
     return {
         "baro": {
             "inHg": _as_float(read["main"], "baro"),
+            "hPa": _hpa_round(read["main_hpa"]),
             "std": bool(read["main_std"]),
             "iesi_inHg": _as_float(read["iesi"], "standby baro"),
+            "iesi_hPa": _hpa_round(read["iesi_hpa"]),
             "iesi_std": bool(read["iesi_std"]),
+            "unit_left": _baro_unit_label(read["unit_left"]),
+            "unit_right": _baro_unit_label(read["unit_right"]),
         }
     }
 
@@ -1395,9 +1422,13 @@ SITUATION_PATHS = {
     "fuel_right_inner": "/consumables/fuel/tank[3]/level-lbs",
     "fuel_right_outer": "/consumables/fuel/tank[4]/level-lbs",
     "baro_inhg": "/instrumentation/altimeter[0]/setting-inhg",
+    "baro_hpa": "/instrumentation/altimeter[0]/setting-hpa",
     "baro_std": "/instrumentation/altimeter[0]/std",
     "baro_iesi_inhg": "/instrumentation/altimeter[6]/setting-inhg",
+    "baro_iesi_hpa": "/instrumentation/altimeter[6]/setting-hpa",
     "baro_iesi_std": "/instrumentation/altimeter[6]/std",
+    "baro_unit_left": "/instrumentation/altimeter/inhg-left",
+    "baro_unit_right": "/instrumentation/altimeter/inhg-right",
     "qnh_sea_level_inhg": "/environment/pressure-sea-level-inhg",
     "wind_from_deg": "/environment/wind-from-heading-deg",
     "wind_speed_kt": "/environment/wind-speed-kt",
@@ -1417,6 +1448,11 @@ async def _situation_snapshot() -> dict[str, Any]:
         raw["fuel_right_outer"],
     ]
     known = [t for t in tanks if t is not None]
+    qnh_hpa = None
+    if raw["qnh_sea_level_inhg"] is not None:
+        qnh_hpa = int(
+            round(_as_float(raw["qnh_sea_level_inhg"], "QNH") * 33.8639)
+        )
     return {
         "fuel": {
             "tanks_lbs": tanks,
@@ -1424,11 +1460,16 @@ async def _situation_snapshot() -> dict[str, Any]:
         },
         "baro": {
             "inHg": raw["baro_inhg"],
+            "hPa": _hpa_round(raw["baro_hpa"]),
             "std": bool(raw["baro_std"]),
             "iesi_inHg": raw["baro_iesi_inhg"],
+            "iesi_hPa": _hpa_round(raw["baro_iesi_hpa"]),
             "iesi_std": bool(raw["baro_iesi_std"]),
+            "unit_left": _baro_unit_label(raw["baro_unit_left"]),
+            "unit_right": _baro_unit_label(raw["baro_unit_right"]),
         },
-        "qnh_sea_level_inhg": raw["qnh_sea_level_inhg"],
+        "qnh_sea_level_inHg": raw["qnh_sea_level_inhg"],
+        "qnh_sea_level_hPa": qnh_hpa,
         "wind": {"from_deg": raw["wind_from_deg"], "speed_kt": raw["wind_speed_kt"]},
         "route": {"distance_remaining_nm": raw["distance_remaining_nm"]},
         "parking_brake": bool(raw["parking_brake"]),
