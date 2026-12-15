@@ -304,7 +304,13 @@ FLIGHT_PATHS = {
     "altitude_ft": "/instrumentation/altimeter/indicated-altitude-ft",
     "agl_ft": "/position/gear-agl-ft",
     "vs_fpm": "/instrumentation/vertical-speed-indicator/indicated-speed-fpm",
-    "heading_deg": "/instrumentation/heading-indicator/indicated-heading-deg",
+    # Magnetic heading: the value the ND shows and the FMGC steers
+    # (/it-autoflight/internal/heading equals it to six decimals, verified
+    # live 2026-12-15). The generic heading-indicator instrument is not
+    # modeled in the A320-family and freezes at its spawn value —
+    # found live by Bob and the flash PM.
+    "heading_deg": "/orientation/heading-magnetic-deg",
+    "heading_true_deg": "/orientation/heading-deg",
     "pitch_deg": "/orientation/pitch-deg",
     "bank_deg": "/orientation/roll-deg",
     "gear_norm": "/gear/gear[0]/position-norm",
@@ -500,8 +506,9 @@ async def get_state() -> dict[str, Any]:
                   clock is flight time, not wall time: it stops while
                   paused and advances faster at high sim rates — the
                   route-manager ETAs are on this clock
-      flight   -- airspeed, Mach, altitude, AGL, vertical speed, heading,
-                  attitude, flaps (lever, resolved configuration, surfaces),
+      flight   -- airspeed, Mach, altitude, AGL, vertical speed, heading
+                  (magnetic, as the ND shows, plus true), attitude,
+                  flaps (lever, resolved configuration, surfaces),
                   gear (lever, command, leg positions), master
                   warning/caution
       situation -- fuel (per tank and total), barometric references in

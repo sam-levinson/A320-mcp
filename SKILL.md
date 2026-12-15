@@ -1075,6 +1075,22 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Generic steam-gauge instrument properties are not modeled in the
+  A320-family.** `/instrumentation/heading-indicator/indicated-heading-deg`
+  froze at its spawn value (the KPHL departure runway heading, 98.7°) for
+  an entire flight during which the aircraft flew ~269° — `get_state`
+  reported the frozen value all along (found live by Bob and the flash
+  PM, 2026-12-15; it also explains the earlier "aircraft turned through
+  north to 098" confusion — the aircraft never turned). Read
+  `/orientation/heading-magnetic-deg` for the heading the ND shows and
+  the FMGC steers — `/it-autoflight/internal/heading` equals it to six
+  decimals, and `syncHdg` syncs from `/it-autoflight/internal/
+  heading-predicted` (magnetic as well). `/orientation/heading-deg` is
+  true heading, ~10° off the display at KPHL/RDU latitudes
+  (variation ≈ −9.6°). The other generic instruments in FLIGHT_PATHS
+  (airspeed-indicator, altimeter, vertical-speed-indicator) were audited
+  live and are driven correctly — the heading indicator is the odd one
+  out. When adding a property read, verify it changes during flight.
 - **Sim time is not wall time.** The flight clock lives at
   `/sim/time/gmt` (sim UTC date-time, e.g. `2026-12-14T21:10:50`),
   `/sim/time/gmt-string` (`21:10:50`), and `/sim/speed-up` (rate
@@ -1391,6 +1407,24 @@ Ordered by value and risk:
   derivation maps 3 → engaged 0, `test_set_heading_selected` asserts the
   dashed-window branch, and a new test covers the showing-window branch.
   Suite 92/92.
+- **2026-12-15** — Heading telemetry bug found by Bob + the flash PM:
+  `flight.heading_deg` read the generic
+  `/instrumentation/heading-indicator/indicated-heading-deg`, which the
+  A320-family does not model — frozen at its spawn value (98.7°, the
+  KPHL departure runway heading) while the aircraft flew ~269°. This
+  also explained the earlier "aircraft turned through north to 098"
+  confusion: the aircraft never turned; the property did. Fixed to
+  `/orientation/heading-magnetic-deg` (magnetic, live, identical to the
+  FMGC's own `/it-autoflight/internal/heading` to six decimals,
+  verified live), with `heading_true_deg` added alongside, mirroring
+  the bearing-pair pattern in the route telemetry. Flash's proposed
+  `/orientation/heading-deg` was true heading — ~10° off the ND at
+  KPHL/RDU latitudes, so the refinement avoids replacing one heading
+  confusion with another. The other generic instruments in FLIGHT_PATHS
+  audited live and cleared (airspeed, Mach, altimeter, V/S all live).
+  The mock seeds the frozen property at its real value (98.739103) so a
+  regression to the old path fails tests. Suite 92/92. Third flash live
+  catch of the day.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

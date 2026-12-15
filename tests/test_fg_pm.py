@@ -80,6 +80,10 @@ async def test_get_state_shape(mock):
     assert t["speed_up"] == 1
     f = s["flight"]
     assert f["on_ground"] is True
+    # Heading reads the live magnetic property (ND/FMGC source), never
+    # the frozen generic heading-indicator (mock seeds it at 98.739103).
+    assert f["heading_deg"] == 280.0
+    assert f["heading_true_deg"] == 270.5
     assert f["flaps"]["config_label"] == "0"
     assert f["gear"]["legs_state"] == "down and locked"
     assert f["gear"]["lever_label"] == "DOWN"
@@ -179,9 +183,7 @@ async def test_set_speed_errors(mock):
 
 async def test_set_heading_selected(mock):
     airborne(mock)
-    mock.set_prop(
-        "/instrumentation/heading-indicator/indicated-heading-deg", 280.0
-    )
+    mock.set_prop("/orientation/heading-magnetic-deg", 280.0)
     r = await fg_pm.set_heading(degrees=90, mode="selected")
     h = r["fcu"]["heading"]
     assert h["deg"] == 90
@@ -198,9 +200,7 @@ async def test_set_heading_selected_from_showing_window_is_hdgsel(mock):
     # the window showing a value (e.g. the managed preview) selects
     # HDG (input lat 0).
     airborne(mock)
-    mock.set_prop(
-        "/instrumentation/heading-indicator/indicated-heading-deg", 280.0
-    )
+    mock.set_prop("/orientation/heading-magnetic-deg", 280.0)
     mock.set_prop("/it-autoflight/input/lat", 1)  # NAV engaged
     mock.set_prop("/it-autoflight/custom/show-hdg", True)
     r = await fg_pm.set_heading(degrees=100, mode="selected")

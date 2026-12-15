@@ -150,7 +150,13 @@ class MockFG:
             "/instrumentation/altimeter/indicated-altitude-ft": 40.0,
             "/position/gear-agl-ft": 40.0,
             "/instrumentation/vertical-speed-indicator/indicated-speed-fpm": 0.0,
-            "/instrumentation/heading-indicator/indicated-heading-deg": 280.0,
+            # Live heading sources: magnetic (what the ND shows and the
+            # FMGC steers) plus true. The generic heading-indicator
+            # instrument is not modeled in the A320-family and would
+            # freeze at spawn (found live 2026-12-15).
+            "/orientation/heading-magnetic-deg": 280.0,
+            "/orientation/heading-deg": 270.5,
+            "/instrumentation/heading-indicator/indicated-heading-deg": 98.739103,
             "/orientation/pitch-deg": 0.0,
             "/orientation/roll-deg": 0.0,
             "/surface-positions/flap-pos-norm": 0.0,
@@ -584,14 +590,11 @@ class MockFG:
             out_lat = self.resolve("/it-autoflight/output/lat")
             if out_lat == 0 or not bool(p["/it-autoflight/custom/show-hdg"]):
                 p["/it-autoflight/input/lat"] = 3
+                # syncHdg syncs the FMGC's heading source (magnetic),
+                # which the real implementation reads from
+                # /it-autoflight/internal/heading-predicted.
                 p["/it-autoflight/input/hdg"] = int(
-                    round(
-                        float(
-                            p[
-                                "/instrumentation/heading-indicator/indicated-heading-deg"
-                            ]
-                        )
-                    )
+                    round(float(p["/orientation/heading-magnetic-deg"]))
                 ) % 360
             else:
                 p["/it-autoflight/input/lat"] = 0
