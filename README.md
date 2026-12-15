@@ -13,6 +13,7 @@ It talks to FlightGear's built-in HTTP interface ("Phi"):
 - `POST /json/<property-path>` with `{"value": ...}` — property writes
 - `POST /run.cgi?value=nasal` — calls the aircraft's own Nasal entry points,
   such as `fcu.FCUController.SPDPull()`
+- `GET /screenshot?canvasindex=N&type=png` — ND screen captures
 
 That means the PM uses the **same FCU code path** as the 3D cockpit and the
 [fpctl](https://github.com/swapdisk/fpctl) hardware, rather than writing
@@ -20,11 +21,9 @@ That means the PM uses the **same FCU code path** as the 3D cockpit and the
 
 ## Scope
 
-Implemented for the first ground test:
-
 | Tool | Purpose |
 | --- | --- |
-| `get_state` | Flight, FCU, AP/FMA, radios (freqs + courses), transponder, situation (fuel, baro, wind, brakes), and warnings — every setting tool's state visible |
+| `get_state` | Flight, sim clock (Zulu time + sim rate — flight time, not wall time), EFIS panels (both sides), FCU, AP/FMA, radios (freqs + courses), transponder, situation (fuel, baro, wind, route telemetry, brakes), and warnings — every setting tool's state visible |
 | `set_speed` | Selected speed (kt or Mach), or managed speed |
 | `set_heading` | Selected heading, or managed heading / NAV |
 | `set_altitude` | Selected altitude window |
@@ -42,6 +41,8 @@ Implemented for the first ground test:
 | `set_course` | LS1 / VOR1 / VOR2 selected course (the RAD NAV values) |
 | `set_autobrake` | OFF/LO/MED/MAX with the aircraft's arming preconditions enforced |
 | `set_parking_brake` | Set or release; ON refused while airborne |
+| `set_efis_nd` | One side's EFIS panel: ND mode (ROSE LS/VOR/NAV, ARC, PLAN), range ring, overlays (CSTR, WPT, VOR.D, NDB, ARPT, TFC, DME), VOR/ADF navaid selectors. The FO side is the PM's own display (PM's discretion); the Captain's side only on the PF's request |
+| `get_nd_image` | ND screenshot as an image (for vision-capable models) plus text telemetry — TO/next waypoint, distances, bearings |
 
 Deliberately not implemented: the stick, thrust levers, rudder, and brakes —
 per Airbus CRM the thrust levers permanently belong to the PF. Also not yet:
@@ -130,6 +131,12 @@ project directory:
 Check it with `opencode mcp list`, or `/mcps` inside OpenCode. Under Code Mode
 the tools appear as `tools.a320_pm.get_state(...)`, etc.
 
+A running MCP process does not pick up code changes. To reload after editing
+`fg_pm.py`, add `"disabled": true,` to the `a320-pm` entry in the config
+file, save, then remove the same line and save again — a fresh process
+spawns with the new code. (Re-running `opencode mcp add` with identical
+content may not restart it.)
+
 Other MCP clients: point them at `.venv/bin/python /full/path/fg_pm.py` over
 stdio, or at `http://127.0.0.1:8765/mcp` when running with `--http`.
 
@@ -153,11 +160,20 @@ set_course(unit="ls1", degrees=225)         # RAD NAV course
 set_parking_brake(on=True)                  # then on=False to release
 tune_radio(kind="com", radio=1, mhz=121.8)
 set_transponder(code="4271", mode="ALTITUDE")
+set_efis_nd(mode="ARC", range_nm=10)        # watch the FO ND change
+get_nd_image(side="right")                  # vision models see the ND
 get_state()
 ```
 
 Notes:
 
+- `set_efis_nd` defaults to the FO (right) panel — the PM's own display,
+  which the PM adjusts at discretion; the Captain's display is only
+  touched when you ask (`side="left"`). It changes the panel immediately
+  — even while the sim is paused, the ND re-renders. `get_nd_image`
+  returns the ND as a PNG (for vision-capable models) plus text telemetry
+  with the TO/next waypoint; with no flight plan the telemetry fields are
+  null.
 - `set_heading` needs the AP or FD engaged; otherwise it raises.
 - `set_flaps(1)` while parked selects configuration 1+F (indicated speed is
   below the 100 kt threshold); the surfaces take a few seconds to travel.
@@ -200,10 +216,12 @@ A complete offline suite lives in `tests/`:
 FCS-derived chains (with real pause semantics), and the Nasal entry points
 the tools call, including the gear lever latch, the 1+F flip-flop, the
 APPR/LOC arm/disarm branches, the autopilot FBW gate, and the autobrake
-arming preconditions. `tests/test_fg_pm.py` exercises all 14 tools: happy
-paths, every guard and precondition error, and the pause-aware
-queued-action behaviors. No simulator, no MCP client, exits non-zero on
-any failure.
+arming preconditions. It also seeds the EFIS panels and route waypoints,
+and serves `/screenshot` for the ND capture tests. `tests/test_fg_pm.py`
+exercises all 20 tools: happy paths, every guard and precondition error,
+the pause-aware queued-action behaviors, and the ND image contract
+(image + telemetry blocks through the real FastMCP client). No simulator,
+no MCP client, exits non-zero on any failure.
 
 **Policy: the suite is part of every change.** When you add a tool,
 improve one, or fix a bug — especially a bug found live in the simulator
@@ -225,6 +243,8 @@ without its mock test is incomplete.
 | `LOC/APPR press did not change the engagement state` | LOC and APPR act only while airborne (gear AGL ≥ 400 ft); a second APPR press disarms an armed approach |
 | `autobrake ... did not arm` | LO/MED require airborne; MAX (RTO) requires weight-on-wheels below 40 kt |
 | `still pending` from `set_autopilot` while paused` | Expected while frozen — engagement settles on unpause |
+| `FlightGear has no canvas index 9/10` | ND canvases not up — is the A320-family aircraft fully loaded and powered? |
+| `the EFIS ... panel did not take` | A320-family aircraft not loaded or initialized |
 
 ## Security
 

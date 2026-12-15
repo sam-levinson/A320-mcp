@@ -4,8 +4,9 @@
 This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
 over MCP: reading the aircraft state, setting FCU targets, tuning radios,
 setting the transponder, selecting flaps and gear, working the FCU buttons,
-engaging the autopilot, and setting baro references, radio courses, and the
-autobrake — all on the pilot flying's command. The human remains pilot
+engaging the autopilot, and setting baro references, radio courses, the
+autobrake, the EFIS/ND panel, and capturing the ND screen — all on the
+pilot flying's command. The human remains pilot
 flying; there are no tools here for the stick, thrust levers, rudder, or
 brakes.
 
@@ -14,6 +15,7 @@ It talks to FlightGear's built-in HTTP interface (the "Phi" interface):
     GET  /json/<property-path>?d=<depth>
     POST /json/<property-path>        {"value": ...}
     POST /run.cgi?value=nasal         {"children":[{"name":"script","value":"..."}]}
+    GET  /screenshot?canvasindex=N&type=png    (ND screen captures)
 
 Start FlightGear with, for example:
 
@@ -49,6 +51,7 @@ from typing import Any, Literal
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.utilities.types import Image
 
 FG_HTTP = os.getenv("FG_HTTP", "http://127.0.0.1:8080")
 FG_TIMEOUT = float(os.getenv("FG_TIMEOUT", "10"))
@@ -61,6 +64,7 @@ class FgLink:
         self.base_url = base_url.rstrip("/")
         # Address portion for the fgfs --httpd hint, e.g. 127.0.0.1:5400.
         self.httpd_addr = self.base_url.split("://", 1)[-1]
+        self._timeout = timeout
         self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
         self._lock = asyncio.Lock()
 
@@ -183,6 +187,48 @@ class FgLink:
                 f"{response.status_code} {response.text[:200]!r}"
             )
 
+    async def screenshot(self, canvas_index: int) -> bytes:
+        """Fetch a canvas screenshot as PNG bytes (via /screenshot).
+
+        FlightGear (Mongoose) frames this response chunked but leaves the
+        connection unread afterwards, which poisons pooled keep-alive
+        connections — the next request on the same socket dies with
+        "illegal status line: b'0'" (verified live 2026-12-15). So this
+        uses a dedicated short-lived client per call; the shared client
+        stays clean for property traffic.
+        """
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                limits=httpx.Limits(max_keepalive_connections=0),
+            ) as client:
+                response = await client.get(
+                    f"{self.base_url}/screenshot",
+                    params={"canvasindex": canvas_index, "type": "png"},
+                )
+        except httpx.HTTPError as exc:
+            raise ToolError(
+                f"cannot reach FlightGear at {self.base_url}: {exc}"
+            ) from exc
+
+        if response.status_code == 404:
+            raise ToolError(
+                f"FlightGear has no canvas index {canvas_index}. Is the "
+                "A320-family aircraft loaded with its ND canvases up?"
+            )
+        if response.status_code >= 400:
+            raise ToolError(
+                f"FlightGear screenshot HTTP {response.status_code} "
+                f"for canvas {canvas_index}: {response.text[:200]!r}"
+            )
+        data = response.content
+        if len(data) < 8 or data[:4] != b"\x89PNG":
+            raise ToolError(
+                f"canvas {canvas_index} did not return a PNG "
+                f"({len(data)} bytes, starts {data[:16]!r})"
+            )
+        return data
+
 
 FG = FgLink(FG_HTTP, timeout=FG_TIMEOUT)
 
@@ -193,8 +239,13 @@ The human is pilot flying (PF) and owns the stick, thrust levers, rudder, and
 brakes. Use these tools only for PM duties: reading state, setting FCU
 targets, tuning radios, setting the transponder, selecting flaps and gear,
 pressing FCU buttons (APPR, LOC, SPD/MACH, HDG/TRK), engaging or disengaging
-the autopilot and autothrust, setting baro references, radio courses, and the
-autobrake — each on the PF's command. Do not change any of these unrequested.
+the autopilot and autothrust, setting baro references, radio courses, the
+autobrake, and the EFIS/ND panel — each on the PF's command. Do not change
+any of these unrequested. The FO's ND panel (side "right") is your own
+display: set its mode, range, overlays, and navaid selectors at your
+discretion to monitor the PF's commanded maneuvers, and mention significant
+changes in your callouts. The Captain's panel (side "left") is the PF's
+display; change it only when asked.
 If a tool reports the simulation is paused, tell the PF: the command latched
 and will execute when the sim is unpaused.
 
@@ -204,6 +255,10 @@ what actually happened. Never claim a mode is engaged unless the returned state
 shows it. If a managed mode is unavailable (for example, no flight plan or no
 CRZ/cost index), say so and offer the selected-mode alternative. Prefer selected
 modes for explicit targets, because managed targets come from the FMGC.
+
+get_nd_image captures the ND as a screenshot plus text telemetry. If you
+can see images, read the display and cross-check it against the telemetry;
+otherwise rely on the telemetry alone.
 
 Be concise and use standard Airbus phraseology: "Speed 250 selected", "Heading
 280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on. For flaps
@@ -236,6 +291,9 @@ SIM_PATHS = {
     "aircraft_dir": "/sim/aircraft-dir",
     "paused": "/sim/freeze/master",
     "elapsed_sec": "/sim/time/elapsed-sec",
+    "gmt": "/sim/time/gmt",
+    "gmt_string": "/sim/time/gmt-string",
+    "speed_up": "/sim/speed-up",
     "fcu_working": "/FMGC/FCU-working",
 }
 
@@ -436,37 +494,55 @@ async def get_state() -> dict[str, Any]:
     """Return a compact snapshot of the aircraft, FCU, AP, radios, and warnings.
 
     Use this before and after PM actions. The result includes:
-      sim      -- aircraft name, paused flag, sim elapsed time
+      sim      -- aircraft name, paused flag, sim elapsed time, and the
+                  sim clock (time.gmt date-time, time.gmt_string
+                  HH:MM:SS Zulu, time.speed_up rate multiplier). The sim
+                  clock is flight time, not wall time: it stops while
+                  paused and advances faster at high sim rates — the
+                  route-manager ETAs are on this clock
       flight   -- airspeed, Mach, altitude, AGL, vertical speed, heading,
                   attitude, flaps (lever, resolved configuration, surfaces),
                   gear (lever, command, leg positions), master
                   warning/caution
       situation -- fuel (per tank and total), barometric references in
                   inHg and hPa with the per-side EFIS display unit, QNH
-                  (both units), wind, route distance remaining, parking
-                  brake, autobrake mode/active/deceleration, speedbrake
-                  lever and ARM state
+                  (both units), wind, route telemetry (TO and next
+                  waypoint, distance remaining), parking brake, autobrake
+                  mode/active/deceleration, speedbrake lever and ARM state
+      efis     -- both EFIS panels: ND mode (with Airbus name), range,
+                  overlays, VOR/ADF navaid selectors
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
       radios   -- COM1/2/3, NAV1/2 frequencies, LS1/VOR1/VOR2 courses,
                   transponder code and mode
     """
-    sim, flight, fcu, radios, flaps, gear, situation = await asyncio.gather(
-        FG.get_many(SIM_PATHS),
-        FG.get_many(FLIGHT_PATHS),
-        _fcu_snapshot(),
-        _radio_snapshot(),
-        _flap_snapshot(),
-        _gear_snapshot(),
-        _situation_snapshot(),
+    sim, flight, fcu, radios, flaps, gear, situation, efis, route = (
+        await asyncio.gather(
+            FG.get_many(SIM_PATHS),
+            FG.get_many(FLIGHT_PATHS),
+            _fcu_snapshot(),
+            _radio_snapshot(),
+            _flap_snapshot(),
+            _gear_snapshot(),
+            _situation_snapshot(),
+            _efis_snapshot(),
+            _route_snapshot(),
+        )
     )
     flight["flaps"] = flaps
     flight["gear"] = gear
+    situation["route"] = route
+    sim["time"] = {
+        "gmt": sim.pop("gmt"),
+        "gmt_string": sim.pop("gmt_string"),
+        "speed_up": sim.pop("speed_up"),
+    }
     return {
         "sim": sim,
         "flight": flight,
         "situation": situation,
+        "efis": efis,
         "fcu": fcu,
         "radios": radios,
     }
@@ -1723,6 +1799,309 @@ async def set_parking_brake(on: bool) -> dict[str, Any]:
     return {"parking_brake": bool(actual)}
 
 
+# ---------------------------------------------------------------------------
+# EFIS / ND control panel and screen capture
+# ---------------------------------------------------------------------------
+
+# EFIS panel property paths, verified live 2026-12-15 against the running
+# sim and Nasal/property-tree-setup.nas of the A320-family repo.
+# efis[0] = Captain (left panel), efis[1] = FO (right panel).
+#
+# The ND mode selector: the sim's native strings, with the Airbus panel
+# names. ILS = ROSE LS, VOR = ROSE VOR, NAV = ROSE NAV.
+EFIS_MODES = ("ILS", "VOR", "NAV", "ARC", "PLAN")
+EFIS_MODE_NAMES = {
+    "ILS": "ROSE LS",
+    "VOR": "ROSE VOR",
+    "NAV": "ROSE NAV",
+    "ARC": "ARC",
+    "PLAN": "PLAN",
+}
+EFIS_RANGES = (10, 20, 40, 80, 160, 320)
+
+# The five panel overlay switches plus TFC and DME. Keys are the Airbus
+# panel labels; values are the property names under inputs/ (the aircraft
+# mixes cases: CSTR/VORD/NDB/DME uppercase, wpt/arpt/tfc lowercase).
+EFIS_OVERLAYS = {
+    "CSTR": "CSTR",
+    "WPT": "wpt",
+    "VOR.D": "VORD",
+    "NDB": "NDB",
+    "ARPT": "arpt",
+    "TFC": "tfc",
+    "DME": "DME",
+}
+
+# VOR/ADF selector switches (note: input/, singular): -1 = ADF, 0 = OFF,
+# 1 = VOR (verified live against the panel switch positions, 2026-12-15).
+EFIS_NAVAID_VALUES = {"OFF": 0, "VOR": 1, "ADF": -1}
+EFIS_NAVAID_LABELS = {0: "OFF", 1: "VOR", -1: "ADF"}
+
+EFIS_SIDE_INDEX = {"left": 0, "right": 1}
+
+# ND canvas screenshot indices, proven live 2026-12-15: flipping the FO
+# range ring changed canvasindex 10 only (canvas 9 stayed byte-identical),
+# so canvas 9 is the Captain's ND and 10 the FO's.
+ND_CANVAS_INDEX = {"left": 9, "right": 10}
+
+
+def _efis_paths(index: int) -> dict[str, str]:
+    base = f"/instrumentation/efis[{index}]"
+    paths = {
+        "mode": f"{base}/nd/display-mode",
+        "range_nm": f"{base}/inputs/range-nm",
+        "navaid1": f"{base}/input/lh-vor-adf",
+        "navaid2": f"{base}/input/rh-vor-adf",
+    }
+    for label, name in EFIS_OVERLAYS.items():
+        paths[f"ov_{label}"] = f"{base}/inputs/{name}"
+    return paths
+
+
+async def _efis_side_snapshot(index: int) -> dict[str, Any]:
+    """One side's EFIS panel: mode, range, overlays, navaid selectors."""
+    raw = await FG.get_many(_efis_paths(index))
+    mode = raw["mode"]
+    overlays = {}
+    for label in EFIS_OVERLAYS:
+        value = raw[f"ov_{label}"]
+        overlays[label] = None if value is None else bool(value)
+    n1, n2 = raw["navaid1"], raw["navaid2"]
+    return {
+        "mode": mode,
+        "mode_name": EFIS_MODE_NAMES.get(mode, mode),
+        "range_nm": raw["range_nm"],
+        "overlays": overlays,
+        "navaid1": n1,
+        "navaid1_label": EFIS_NAVAID_LABELS.get(n1, n1),
+        "navaid2": n2,
+        "navaid2_label": EFIS_NAVAID_LABELS.get(n2, n2),
+    }
+
+
+async def _efis_snapshot() -> dict[str, Any]:
+    """Both EFIS panels, keyed by side."""
+    left, right = await asyncio.gather(
+        _efis_side_snapshot(0),
+        _efis_side_snapshot(1),
+    )
+    return {"left": left, "right": right}
+
+
+def _efis_overlay_label(key: str) -> str | None:
+    """Canonical panel label for an overlay key, case/dot tolerant."""
+    wanted = str(key).replace(".", "").replace(" ", "").upper()
+    for label in EFIS_OVERLAYS:
+        if label.replace(".", "").upper() == wanted:
+            return label
+    return None
+
+
+@mcp.tool
+async def set_efis_nd(
+    side: Literal["left", "right"] = "right",
+    mode: Literal["ILS", "VOR", "NAV", "ARC", "PLAN"] | None = None,
+    range_nm: int | None = None,
+    overlays: dict[str, bool] | None = None,
+    navaid1: Literal["OFF", "VOR", "ADF"] | None = None,
+    navaid2: Literal["OFF", "VOR", "ADF"] | None = None,
+) -> dict[str, Any]:
+    """Set the EFIS control panel for one ND (PM display management).
+
+    Args:
+        side: "left" (Captain) or "right" (FO). The FO panel is the PM's
+            own display — adjust it as needed to monitor the PF's
+            commanded maneuvers. The Captain's panel is the PF's display;
+            change it only on the PF's request.
+        mode: ND mode, using the sim's native strings: ILS (ROSE LS),
+            VOR (ROSE VOR), NAV (ROSE NAV), ARC, or PLAN.
+        range_nm: Range ring: 10, 20, 40, 80, 160, or 320 NM.
+        overlays: Overlay switches to set, by panel label: CSTR, WPT,
+            VOR.D, NDB, ARPT, TFC, DME — each true or false. Omitted
+            keys are left untouched, so {"CSTR": true, "WPT": true}
+            switches two on without disturbing the rest.
+        navaid1: The left pointer's source: OFF, VOR (VOR1), or ADF (ADF1).
+        navaid2: The right pointer's source: OFF, VOR (VOR2), or ADF (ADF2).
+
+    Provide at least one setting; the whole request is validated before
+    anything is written, so a bad argument cannot half-apply. Every value
+    is verified by readback and the returned state covers both sides.
+    These are direct panel property writes — they take effect immediately,
+    even while the sim is paused (verified live: the ND re-renders while
+    paused).
+    """
+    if side not in EFIS_SIDE_INDEX:
+        raise ToolError('side must be "left" or "right"')
+    if (
+        mode is None
+        and range_nm is None
+        and overlays is None
+        and navaid1 is None
+        and navaid2 is None
+    ):
+        raise ToolError(
+            "provide at least one of mode=, range_nm=, overlays=, "
+            "navaid1=, navaid2="
+        )
+
+    # Validate the whole request before touching the panel.
+    if mode is not None:
+        mode = str(mode).upper()
+        if mode not in EFIS_MODES:
+            raise ToolError(
+                f"EFIS mode must be one of {list(EFIS_MODES)} "
+                "(ILS=ROSE LS, VOR=ROSE VOR, NAV=ROSE NAV); "
+                f"got {mode!r}"
+            )
+    if range_nm is not None:
+        try:
+            range_nm = int(range_nm)
+        except (TypeError, ValueError) as exc:
+            raise ToolError(
+                f"EFIS range must be one of {list(EFIS_RANGES)} "
+                f"(got {range_nm!r})"
+            ) from exc
+        if range_nm not in EFIS_RANGES:
+            raise ToolError(
+                f"EFIS range must be one of {list(EFIS_RANGES)} "
+                f"(got {range_nm})"
+            )
+    overlay_writes: dict[str, bool] = {}
+    if overlays is not None:
+        for key, value in overlays.items():
+            label = _efis_overlay_label(key)
+            if label is None:
+                raise ToolError(
+                    f"unknown overlay {key!r}; valid labels: "
+                    f"{list(EFIS_OVERLAYS)}"
+                )
+            if not isinstance(value, bool):
+                raise ToolError(
+                    f"overlay {label} must be true or false (got {value!r})"
+                )
+            overlay_writes[label] = value
+    navaid_writes: dict[str, int] = {}
+    for name, value in (("navaid1", navaid1), ("navaid2", navaid2)):
+        if value is None:
+            continue
+        value = str(value).upper()
+        if value not in EFIS_NAVAID_VALUES:
+            raise ToolError(
+                f"{name} must be OFF, VOR, or ADF (got {value!r})"
+            )
+        navaid_writes[name] = EFIS_NAVAID_VALUES[value]
+
+    index = EFIS_SIDE_INDEX[side]
+    base = f"/instrumentation/efis[{index}]"
+    if mode is not None:
+        await FG.set(f"{base}/nd/display-mode", mode)
+    if range_nm is not None:
+        await FG.set(f"{base}/inputs/range-nm", range_nm)
+    for label, value in overlay_writes.items():
+        await FG.set(f"{base}/inputs/{EFIS_OVERLAYS[label]}", value)
+    for name, value in navaid_writes.items():
+        prefix = "lh" if name == "navaid1" else "rh"
+        await FG.set(f"{base}/input/{prefix}-vor-adf", value)
+
+    # Direct property writes settle instantly (no FCS rules involved),
+    # so a single readback settles the verification.
+    snap = await _efis_snapshot()
+    panel = snap[side]
+    problems = []
+    if mode is not None and panel["mode"] != mode:
+        problems.append(f"mode is {panel['mode']!r}, wanted {mode!r}")
+    if range_nm is not None and panel["range_nm"] != range_nm:
+        problems.append(
+            f"range is {panel['range_nm']!r}, wanted {range_nm}"
+        )
+    for label, value in overlay_writes.items():
+        if panel["overlays"].get(label) != value:
+            problems.append(
+                f"overlay {label} is {panel['overlays'].get(label)!r}, "
+                f"wanted {value}"
+            )
+    for name, value in navaid_writes.items():
+        if panel[name] != value:
+            problems.append(
+                f"{name} is {panel[name]!r} "
+                f"({panel[f'{name}_label']}), "
+                f"wanted {EFIS_NAVAID_LABELS[value]}"
+            )
+    if problems:
+        raise ToolError(
+            f"the EFIS {side} panel did not take: {'; '.join(problems)}. "
+            "Is the A320-family aircraft loaded and initialized?"
+        )
+    return {"efis": snap}
+
+
+@mcp.tool
+async def get_nd_image(side: Literal["left", "right"] = "right") -> list[Any]:
+    """Capture the navigation display as a PNG screenshot (PM action).
+
+    Args:
+        side: "left" (Captain) or "right" (FO) ND.
+
+    Returns two blocks: the ND screenshot as an image for vision-capable
+    clients, and a text block with the same panel settings (mode, range,
+    overlays, navaid selectors) plus route telemetry (TO and next
+    waypoint, distances, bearings, distance remaining). Text-only clients
+    should rely on the telemetry block. Works while the sim is paused —
+    the ND renders live either way (verified 2026-12-15).
+    """
+    if side not in EFIS_SIDE_INDEX:
+        raise ToolError('side must be "left" or "right"')
+
+    png = await FG.screenshot(ND_CANVAS_INDEX[side])
+    efis, route = await asyncio.gather(
+        _efis_side_snapshot(EFIS_SIDE_INDEX[side]),
+        _route_snapshot(),
+    )
+    return [
+        Image(data=png, format="png"),
+        {"side": side, "efis": efis, "route": route},
+    ]
+
+
+# Route-manager telemetry (verified live 2026-12-15: wp[0] is the active
+# TO waypoint, wp[1] the next; the ident property is named id, not ident).
+ROUTE_PATHS = {
+    "active": "/autopilot/route-manager/active",
+    "distance_remaining_nm": "/autopilot/route-manager/distance-remaining-nm",
+    "to_id": "/autopilot/route-manager/wp[0]/id",
+    "to_distance_nm": "/autopilot/route-manager/wp[0]/dist",
+    "to_bearing_deg": "/autopilot/route-manager/wp[0]/bearing-deg",
+    "to_true_bearing_deg": "/autopilot/route-manager/wp[0]/true-bearing-deg",
+    "to_eta": "/autopilot/route-manager/wp[0]/eta",
+    "next_id": "/autopilot/route-manager/wp[1]/id",
+    "next_distance_nm": "/autopilot/route-manager/wp[1]/dist",
+    "next_bearing_deg": "/autopilot/route-manager/wp[1]/bearing-deg",
+    "next_true_bearing_deg": "/autopilot/route-manager/wp[1]/true-bearing-deg",
+}
+
+
+async def _route_snapshot() -> dict[str, Any]:
+    """TO/next waypoint telemetry and route progress (nulls without a route)."""
+    raw = await FG.get_many(ROUTE_PATHS)
+    return {
+        "active": None if raw["active"] is None else bool(raw["active"]),
+        "distance_remaining_nm": raw["distance_remaining_nm"],
+        "to_waypoint": {
+            "id": raw["to_id"],
+            "distance_nm": raw["to_distance_nm"],
+            "bearing_deg": raw["to_bearing_deg"],
+            "true_bearing_deg": raw["to_true_bearing_deg"],
+            "eta": raw["to_eta"],
+        },
+        "next_waypoint": {
+            "id": raw["next_id"],
+            "distance_nm": raw["next_distance_nm"],
+            "bearing_deg": raw["next_bearing_deg"],
+            "true_bearing_deg": raw["next_true_bearing_deg"],
+        },
+    }
+
+
 SITUATION_PATHS = {
     "fuel_left_outer": "/consumables/fuel/tank[0]/level-lbs",
     "fuel_left_inner": "/consumables/fuel/tank[1]/level-lbs",
@@ -1740,7 +2119,6 @@ SITUATION_PATHS = {
     "qnh_sea_level_inhg": "/environment/pressure-sea-level-inhg",
     "wind_from_deg": "/environment/wind-from-heading-deg",
     "wind_speed_kt": "/environment/wind-speed-kt",
-    "distance_remaining_nm": "/autopilot/route-manager/distance-remaining-nm",
     "parking_brake": "/controls/gear/brake-parking",
     "autobrake_mode": "/controls/autobrake/mode",
     "autobrake_active": "/controls/autobrake/active",
@@ -1786,7 +2164,6 @@ async def _situation_snapshot() -> dict[str, Any]:
         "qnh_sea_level_inHg": raw["qnh_sea_level_inhg"],
         "qnh_sea_level_hPa": qnh_hpa,
         "wind": {"from_deg": raw["wind_from_deg"], "speed_kt": raw["wind_speed_kt"]},
-        "route": {"distance_remaining_nm": raw["distance_remaining_nm"]},
         "parking_brake": bool(raw["parking_brake"]),
         "autobrake": {
             "mode": AUTOBRAKE_LABELS.get(

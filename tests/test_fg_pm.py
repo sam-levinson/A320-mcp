@@ -15,6 +15,7 @@ A tool change that lands without its mock test is incomplete.
 """
 
 import asyncio
+import base64
 import sys
 import traceback
 import warnings
@@ -31,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import fg_pm  # noqa: E402
 from fastmcp.exceptions import ToolError  # noqa: E402
-from mock_fg import MockFG  # noqa: E402
+from mock_fg import MockFG, PNG_1PX  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +71,13 @@ async def test_get_state_shape(mock):
     assert s["sim"]["aircraft"] == "A320neo-PW"
     assert s["sim"]["fcu_working"] is True
     assert s["sim"]["paused"] is False
+    assert s["sim"]["elapsed_sec"] == 100.0
+    # The sim clock: flight time, not wall time (freezes while paused,
+    # scales with the sim rate). Native FG property names.
+    t = s["sim"]["time"]
+    assert t["gmt"] == "2026-12-14T21:10:50"
+    assert t["gmt_string"] == "21:10:50"
+    assert t["speed_up"] == 1
     f = s["flight"]
     assert f["on_ground"] is True
     assert f["flaps"]["config_label"] == "0"
@@ -83,8 +91,20 @@ async def test_get_state_shape(mock):
     assert sit["baro"]["unit_right"] == "hPa"
     assert sit["qnh_sea_level_hPa"] == 1013
     assert sit["wind"]["speed_kt"] == 5.0
+    assert sit["route"]["active"] is True
     assert sit["route"]["distance_remaining_nm"] == 42.0
+    assert sit["route"]["to_waypoint"]["id"] == "ESELL"
+    assert sit["route"]["to_waypoint"]["distance_nm"] == 2.25
+    assert sit["route"]["to_waypoint"]["bearing_deg"] == 267.3
+    assert sit["route"]["next_waypoint"]["id"] == "KRDU-23L"
     assert sit["parking_brake"] is False
+    efis = s["efis"]
+    assert efis["left"]["mode"] == "NAV"
+    assert efis["left"]["mode_name"] == "ROSE NAV"
+    assert efis["left"]["range_nm"] == 20
+    assert efis["right"]["overlays"]["CSTR"] is False
+    assert efis["right"]["navaid1_label"] == "OFF"
+    assert efis["right"]["navaid2_label"] == "OFF"
     assert s["fcu"]["speed"]["mode"] == "managed"
     # On the ground the aircraft forces lat/vert modes to 9 (none) —
     # verified live at the gate on 2026-12-10.
@@ -720,6 +740,208 @@ async def test_set_speedbrake_invalid(mock):
 
 
 # ---------------------------------------------------------------------------
+# EFIS / ND panel and ND screen capture
+# ---------------------------------------------------------------------------
+
+
+async def test_set_efis_nd_mode_and_range(mock):
+    result = await fg_pm.set_efis_nd(side="right", mode="ARC", range_nm=40)
+    r = result["efis"]["right"]
+    assert r["mode"] == "ARC"
+    assert r["mode_name"] == "ARC"
+    assert r["range_nm"] == 40
+    # The Captain's panel is untouched
+    assert result["efis"]["left"]["mode"] == "NAV"
+    assert result["efis"]["left"]["range_nm"] == 20
+
+
+async def test_set_efis_nd_airbus_mode_names(mock):
+    result = await fg_pm.set_efis_nd(side="left", mode="ILS")
+    assert result["efis"]["left"]["mode"] == "ILS"
+    assert result["efis"]["left"]["mode_name"] == "ROSE LS"
+    assert result["efis"]["right"]["mode"] == "NAV"  # FO side untouched
+
+
+async def test_set_efis_nd_all_overlays(mock):
+    result = await fg_pm.set_efis_nd(
+        side="right",
+        overlays={
+            "CSTR": True,
+            "WPT": True,
+            "VOR.D": True,
+            "NDB": True,
+            "ARPT": True,
+            "TFC": True,
+            "DME": True,
+        },
+    )
+    assert result["efis"]["right"]["overlays"] == {
+        "CSTR": True,
+        "WPT": True,
+        "VOR.D": True,
+        "NDB": True,
+        "ARPT": True,
+        "TFC": True,
+        "DME": True,
+    }
+
+
+async def test_set_efis_nd_overlays_partial_and_case_tolerant(mock):
+    # One overlay on; the others stay untouched; the key matching is
+    # case- and dot-tolerant ("vord" matches the VOR.D switch).
+    result = await fg_pm.set_efis_nd(side="right", overlays={"vord": True})
+    ov = result["efis"]["right"]["overlays"]
+    assert ov["VOR.D"] is True
+    assert ov["CSTR"] is False
+    assert ov["WPT"] is False
+
+
+async def test_set_efis_nd_navaids(mock):
+    result = await fg_pm.set_efis_nd(
+        side="right", navaid1="VOR", navaid2="ADF"
+    )
+    r = result["efis"]["right"]
+    assert r["navaid1"] == 1
+    assert r["navaid1_label"] == "VOR"
+    assert r["navaid2"] == -1
+    assert r["navaid2_label"] == "ADF"
+
+
+async def test_set_efis_nd_navaid_off(mock):
+    mock.set_prop("/instrumentation/efis[1]/input/lh-vor-adf", 1)
+    result = await fg_pm.set_efis_nd(side="right", navaid1="OFF")
+    assert result["efis"]["right"]["navaid1"] == 0
+    assert result["efis"]["right"]["navaid1_label"] == "OFF"
+
+
+async def test_set_efis_nd_works_while_paused(mock):
+    # EFIS writes are direct panel properties with no FCS rules behind
+    # them: they take and verify while paused (verified live 2026-12-15).
+    mock.set_prop("/sim/freeze/master", True)
+    result = await fg_pm.set_efis_nd(
+        side="right", mode="PLAN", range_nm=160, overlays={"WPT": True}
+    )
+    r = result["efis"]["right"]
+    assert r["mode"] == "PLAN"
+    assert r["range_nm"] == 160
+    assert r["overlays"]["WPT"] is True
+
+
+async def test_set_efis_nd_errors(mock):
+    await expect_tool_error(fg_pm.set_efis_nd(side="right"), "at least one")
+    await expect_tool_error(fg_pm.set_efis_nd(mode="SPLAT"), "mode must be")
+    await expect_tool_error(
+        fg_pm.set_efis_nd(range_nm=30), "range must be one of"
+    )
+    await expect_tool_error(
+        fg_pm.set_efis_nd(overlays={"BAD": True}), "unknown overlay"
+    )
+    await expect_tool_error(
+        fg_pm.set_efis_nd(overlays={"CSTR": "yes"}), "must be true or false"
+    )
+    await expect_tool_error(fg_pm.set_efis_nd(navaid1="GPS"), "must be OFF, VOR, or ADF")
+    await expect_tool_error(
+        fg_pm.set_efis_nd(side="center", mode="ARC"),
+        'side must be "left" or "right"',
+    )
+
+
+async def test_set_efis_nd_bad_request_not_half_applied(mock):
+    # The whole request is validated before any write: the good mode
+    # must not have been applied when the bad overlay is rejected.
+    await expect_tool_error(
+        fg_pm.set_efis_nd(mode="ARC", overlays={"BOGUS": True}),
+        "unknown overlay",
+    )
+    s = await fg_pm.get_state()
+    assert s["efis"]["right"]["mode"] == "NAV"
+
+
+async def test_get_nd_image_returns_image_and_telemetry(mock):
+    result = await fg_pm.get_nd_image("right")
+    assert isinstance(result, list) and len(result) == 2
+    image, telemetry = result
+    assert isinstance(image, fg_pm.Image)
+    assert image.data == PNG_1PX
+    content = image.to_image_content()
+    assert content.type == "image"
+    assert content.mime_type == "image/png"
+    assert base64.b64decode(content.data) == PNG_1PX
+    # FO side: canvasindex 10 (Captain is 9)
+    assert mock.last_canvasindex == "10"
+    assert telemetry["side"] == "right"
+    assert telemetry["efis"]["mode"] == "NAV"
+    assert telemetry["efis"]["overlays"]["CSTR"] is False
+    assert telemetry["route"]["to_waypoint"]["id"] == "ESELL"
+    assert telemetry["route"]["to_waypoint"]["distance_nm"] == 2.25
+    assert telemetry["route"]["next_waypoint"]["id"] == "KRDU-23L"
+
+
+async def test_get_nd_image_left_is_captain_canvas(mock):
+    result = await fg_pm.get_nd_image(side="left")
+    assert mock.last_canvasindex == "9"
+    assert result[1]["side"] == "left"
+    assert result[1]["efis"]["mode"] == "NAV"
+
+
+async def test_get_nd_image_serializes_to_image_and_text_blocks(mock):
+    # The MCP wire contract: the list becomes one ImageContent block for
+    # vision-capable clients plus one TextContent block with the JSON
+    # telemetry. Verified through the real FastMCP client path.
+    import json as _json
+
+    from fastmcp import Client
+
+    try:
+        async with Client(fg_pm.mcp) as client:
+            result = await client.call_tool("get_nd_image", {"side": "right"})
+    finally:
+        # The in-memory client runs the server lifespan, whose cleanup
+        # closes the module's FG link; restore a fresh one for the tests
+        # that follow.
+        fg_pm.FG = fg_pm.FgLink(mock.url)
+    blocks = result.content
+    assert [b.type for b in blocks] == ["image", "text"]
+    assert blocks[0].mime_type == "image/png"
+    assert base64.b64decode(blocks[0].data) == PNG_1PX
+    telemetry = _json.loads(blocks[1].text)
+    assert telemetry["side"] == "right"
+    assert telemetry["route"]["to_waypoint"]["id"] == "ESELL"
+
+
+async def test_get_nd_image_invalid_side(mock):
+    await expect_tool_error(
+        fg_pm.get_nd_image("center"), 'side must be "left" or "right"'
+    )
+
+
+async def test_screenshot_bad_canvas_index(mock):
+    await expect_tool_error(fg_pm.FG.screenshot(999), "no canvas index 999")
+
+
+async def test_route_telemetry_tolerates_missing_route(mock):
+    for p in (
+        "/autopilot/route-manager/wp[0]/id",
+        "/autopilot/route-manager/wp[0]/dist",
+        "/autopilot/route-manager/wp[0]/bearing-deg",
+        "/autopilot/route-manager/wp[0]/true-bearing-deg",
+        "/autopilot/route-manager/wp[0]/eta",
+        "/autopilot/route-manager/wp[1]/id",
+        "/autopilot/route-manager/wp[1]/dist",
+        "/autopilot/route-manager/wp[1]/bearing-deg",
+        "/autopilot/route-manager/wp[1]/true-bearing-deg",
+    ):
+        mock.set_prop(p, None)
+    mock.set_prop("/autopilot/route-manager/active", False)
+    s = await fg_pm.get_state()
+    route = s["situation"]["route"]
+    assert route["active"] is False
+    assert route["to_waypoint"]["id"] is None
+    assert route["to_waypoint"]["distance_nm"] is None
+    assert route["next_waypoint"]["id"] is None
+
+
+# ---------------------------------------------------------------------------
 # set_vertical_mode (ALT knob open/managed)
 # ---------------------------------------------------------------------------
 
@@ -800,6 +1022,9 @@ async def test_unreachable_flightgear_error(mock):
     fg_pm.FG = dead
     try:
         await expect_tool_error(fg_pm.get_state(), "cannot reach FlightGear")
+        await expect_tool_error(
+            fg_pm.get_nd_image("right"), "cannot reach FlightGear"
+        )
     finally:
         await dead.close()
         fg_pm.FG = original
@@ -878,6 +1103,21 @@ TESTS = [
     test_set_speedbrake_down,
     test_set_speedbrake_paused_is_queued,
     test_set_speedbrake_invalid,
+    test_set_efis_nd_mode_and_range,
+    test_set_efis_nd_airbus_mode_names,
+    test_set_efis_nd_all_overlays,
+    test_set_efis_nd_overlays_partial_and_case_tolerant,
+    test_set_efis_nd_navaids,
+    test_set_efis_nd_navaid_off,
+    test_set_efis_nd_works_while_paused,
+    test_set_efis_nd_errors,
+    test_set_efis_nd_bad_request_not_half_applied,
+    test_get_nd_image_returns_image_and_telemetry,
+    test_get_nd_image_left_is_captain_canvas,
+    test_get_nd_image_serializes_to_image_and_text_blocks,
+    test_get_nd_image_invalid_side,
+    test_screenshot_bad_canvas_index,
+    test_route_telemetry_tolerates_missing_route,
     test_set_vertical_mode_open_descent,
     test_set_vertical_mode_open_climb,
     test_set_vertical_mode_managed_descent,

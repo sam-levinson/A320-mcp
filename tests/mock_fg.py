@@ -23,6 +23,7 @@ tests in the same change. A tool change that lands without its mock test
 is incomplete.
 """
 
+import base64
 import json
 import re
 import threading
@@ -32,6 +33,13 @@ from urllib.parse import urlsplit, parse_qs, unquote
 INHG_TO_HPA = 33.8639  # the constant FMGC-b.nas itself uses
 
 GUI_MODES = ["OFF", "STANDBY", "TEST", "GROUND", "ON", "ALTITUDE"]
+
+# A valid 1x1 transparent PNG: what the mock /screenshot endpoint serves.
+# The real FlightGear returns ~55 KB ND renders from the same call.
+PNG_1PX = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+    "AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
 
 
 class MockFG:
@@ -77,6 +85,7 @@ class MockFG:
         self._flaps_input_last = 0
         self._one_f_enable = 0
         self._auto_sb = 0.0
+        self.last_canvasindex = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -104,6 +113,11 @@ class MockFG:
             "/sim/aircraft-dir": "/mock/a320",
             "/sim/freeze/master": False,
             "/sim/time/elapsed-sec": 100.0,
+            # Sim clock: frozen while paused, rate-scaled by /sim/speed-up.
+            # Values observed live 2026-12-15 (sim in cruise to KRDU).
+            "/sim/time/gmt": "2026-12-14T21:10:50",
+            "/sim/time/gmt-string": "21:10:50",
+            "/sim/speed-up": 1,
             "/FMGC/FCU-working": True,
             # FCU inputs
             "/it-autoflight/input/kts": 250,
@@ -186,6 +200,42 @@ class MockFG:
             "/consumables/fuel/tank[4]/level-lbs": 1000.0,
             # Route
             "/autopilot/route-manager/distance-remaining-nm": 42.0,
+            # Waypoint telemetry (live-verified shapes: the ident property
+            # is named id; wp[0] is the active TO waypoint)
+            "/autopilot/route-manager/active": True,
+            "/autopilot/route-manager/wp[0]/id": "ESELL",
+            "/autopilot/route-manager/wp[0]/dist": 2.25,
+            "/autopilot/route-manager/wp[0]/bearing-deg": 267.3,
+            "/autopilot/route-manager/wp[0]/true-bearing-deg": 257.6,
+            "/autopilot/route-manager/wp[0]/eta": "0:26",
+            "/autopilot/route-manager/wp[1]/id": "KRDU-23L",
+            "/autopilot/route-manager/wp[1]/dist": 24.6,
+            "/autopilot/route-manager/wp[1]/bearing-deg": 239.0,
+            "/autopilot/route-manager/wp[1]/true-bearing-deg": 229.5,
+            # EFIS control panels (efis[0] = Captain, efis[1] = FO),
+            # defaults per property-tree-setup.nas
+            "/instrumentation/efis[0]/nd/display-mode": "NAV",
+            "/instrumentation/efis[0]/inputs/range-nm": 20,
+            "/instrumentation/efis[0]/inputs/CSTR": False,
+            "/instrumentation/efis[0]/inputs/wpt": False,
+            "/instrumentation/efis[0]/inputs/VORD": False,
+            "/instrumentation/efis[0]/inputs/NDB": False,
+            "/instrumentation/efis[0]/inputs/arpt": False,
+            "/instrumentation/efis[0]/inputs/tfc": False,
+            "/instrumentation/efis[0]/inputs/DME": False,
+            "/instrumentation/efis[0]/input/lh-vor-adf": 0,
+            "/instrumentation/efis[0]/input/rh-vor-adf": 0,
+            "/instrumentation/efis[1]/nd/display-mode": "NAV",
+            "/instrumentation/efis[1]/inputs/range-nm": 20,
+            "/instrumentation/efis[1]/inputs/CSTR": False,
+            "/instrumentation/efis[1]/inputs/wpt": False,
+            "/instrumentation/efis[1]/inputs/VORD": False,
+            "/instrumentation/efis[1]/inputs/NDB": False,
+            "/instrumentation/efis[1]/inputs/arpt": False,
+            "/instrumentation/efis[1]/inputs/tfc": False,
+            "/instrumentation/efis[1]/inputs/DME": False,
+            "/instrumentation/efis[1]/input/lh-vor-adf": 0,
+            "/instrumentation/efis[1]/input/rh-vor-adf": 0,
             # Autobrake / brakes
             "/controls/autobrake/mode": 0,
             "/controls/autobrake/active": False,
@@ -210,6 +260,7 @@ class MockFG:
         self._flaps_input_last = 0
         self._one_f_enable = 0
         self._auto_sb = 0.0
+        self.last_canvasindex = None
         self._derive_all()
 
     # -- test-side helpers --------------------------------------------------
@@ -653,6 +704,18 @@ class MockFG:
 
             def do_GET(self):
                 path = unquote(urlsplit(self.path).path)
+
+                # ND/MCDU canvas screenshots. The mock serves a 1x1 PNG
+                # for the known ND canvas indices (9 = Captain, 10 = FO,
+                # verified live); anything else is a 404 like FlightGear.
+                if path == "/screenshot":
+                    query = parse_qs(urlsplit(self.path).query)
+                    index = query.get("canvasindex", [""])[0]
+                    mock.last_canvasindex = index
+                    if index in ("9", "10"):
+                        return self._send(200, PNG_1PX, "image/png")
+                    return self._send(404, "no such canvas", "text/plain")
+
                 if not path.startswith("/json/"):
                     return self._send(404, "{}")
                 prop = "/" + path[len("/json/"):]

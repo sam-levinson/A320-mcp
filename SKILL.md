@@ -628,6 +628,48 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
   the latch-aware path, same as fpctl. Never write `lever-cockpit`
   directly: a raw write bypasses the ground latch (parking-lot crunch).
 
+### 6.14 EFIS / ND control panel and screen capture
+
+Verified live 2026-12-15 (sim paused, in flight to KRDU) plus
+`Nasal/property-tree-setup.nas`, `Nasal/Panels/efis.nas`, and
+`Models/Instruments/ND/canvas/ND.nas` of the A320-family repo:
+
+- Two independent panels: `/instrumentation/efis[0]` = Captain (left),
+  `/instrumentation/efis[1]` = FO (right). No Nasal entry points — the 3D
+  panel knobs write these properties directly, so the MCP writes them
+  directly too (same doctrine as baro QNH settings).
+- ND mode: `/instrumentation/efis[N]/nd/display-mode` (STRING) —
+  `"ILS"`, `"VOR"`, `"NAV"`, `"ARC"`, `"PLAN"`; Airbus names ROSE LS,
+  ROSE VOR, ROSE NAV, ARC, PLAN. Default `"NAV"`.
+- Range ring: `/instrumentation/efis[N]/inputs/range-nm` (INT) — 10, 20,
+  40, 80, 160, 320. Default 20.
+- Overlay switches under `inputs/` (BOOL, default 0): `CSTR`, `wpt`,
+  `VORD`, `NDB`, `arpt`, `tfc`, `DME` — note the aircraft's mixed case
+  (uppercase CSTR/VORD/NDB/DME, lowercase wpt/arpt/tfc). The tool keys are
+  the Airbus panel labels (CSTR, WPT, VOR.D, NDB, ARPT, TFC, DME).
+- VOR/ADF selector switches under `input/` (singular!): `lh-vor-adf`
+  (left pointer, VOR1/ADF1) and `rh-vor-adf` (right pointer, VOR2/ADF2).
+  Three-position encoding: `-1` = ADF, `0` = OFF, `1` = VOR.
+- BOOL nodes read back through `/json` as JSON `true`/`false`; writes of
+  JSON `true`/`false` round-trip cleanly (verified live).
+- **The ND canvas re-renders while the sim is paused.** Flipping the FO
+  range ring while frozen changed the screenshot bytes within a second
+  (verified live 2026-12-15) — EFIS setup works fully while paused, and
+  `get_nd_image` captures live content either way.
+- Screenshot endpoint: `GET /screenshot?canvasindex=N&type=png`.
+  **Captain ND = canvasindex 9, FO ND = canvasindex 10** — proven live by
+  flipping the FO range ring: canvas 10's PNG changed (53555 -> 57449
+  bytes), canvas 9 stayed byte-identical. The canvases are created in
+  `ND.nas` (`nd_display.main` before `nd_display.right`); MCDU is 18.
+  A live ND PNG is ~53-57 KB.
+- Route-manager waypoint telemetry (also verified live):
+  `/autopilot/route-manager/wp[0]/` is the active TO waypoint, `wp[1]/`
+  the next. Children: `id` (**the ident property is named `id`, not
+  `ident`**), `dist`, `eta`, `bearing-deg` (magnetic), `true-bearing-deg`,
+  `distance-along-route-nm`, `remaining-distance-nm`. `current-wp` is the
+  index into the full route. Live check matched Bob's ND readout exactly
+  (ESELL 2.3 NM 267°, next KRDU-23L).
+
 ---
 
 ## 7. The MCP server: `fg_pm.py`
@@ -636,7 +678,7 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 
 | Tool | Signature | Behavior |
 | --- | --- | --- |
-| `get_state` | `()` | Snapshot of sim, flight, situation (fuel, baro, QNH, wind, route distance, parking brake, autobrake, speedbrake), FCU, AP/FMA, radios (frequencies, courses, transponder), warnings. Every setting tool's state is visible here. |
+| `get_state` | `()` | Snapshot of sim (aircraft, paused flag, **sim clock**: `time.gmt` date-time, `time.gmt_string` HH:MM:SS Zulu, `time.speed_up` rate — flight time, not wall time; route-manager ETAs use it), flight, situation (fuel, baro, QNH, wind, parking brake, autobrake, speedbrake, route telemetry: TO/next waypoint, distance remaining), **efis (both panels: mode, range, overlays, navaid selectors)**, FCU, AP/FMA, radios (frequencies, courses, transponder), warnings. Every setting tool's state is visible here. |
 | `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
 | `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls, verifies HDG mode, writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
@@ -654,6 +696,8 @@ Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
 | `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
 | `set_autobrake` | `(mode)` | `systems.Autobrake.arm_autobrake` + mode verification; LO/MED airborne-only, MAX = ground RTO (below 40 kt) — preconditions in the error. |
 | `set_parking_brake` | `(on)` | Write + verify; ON refused while airborne (PM challenge). |
+| `set_efis_nd` | `(side="right", mode, range_nm, overlays, navaid1, navaid2)` | One side's EFIS panel at a time (efis[0]/[1]). The FO side is the PM's **own display, at PM discretion**; the Captain's side is the PF's display, request-only (§7.2 rule 7). Native mode strings with Airbus names in the docstring; range 10-320; overlays keyed by panel label (case/dot-tolerant), omitted keys untouched; navaid selectors OFF/VOR/ADF (-1/0/1). Whole request validated before any write; every value readback-verified. Direct property writes — take effect immediately even paused (§6.14). |
+| `get_nd_image` | `(side="right")` | Captures the ND (canvasindex 9/10) as a PNG and returns two MCP blocks: ImageContent for vision-capable clients, TextContent with the panel settings and route telemetry for everyone. Works while paused. |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
@@ -681,6 +725,11 @@ preconditions, side effects, and failure modes.
    execution as remote code execution.
 7. **Request-driven.** Do not add autonomous polling/action loops inside the MCP
    server unless Bob asks. Event subscriptions are a future extension.
+   The FO's ND (the PM's own display) is the one discretionary surface:
+   the PM may adjust its mode, range, overlays, and navaid selectors at
+   discretion to support commanded maneuvers, announcing significant
+   changes in callouts (Bob's CRM call, 2026-12-15). The Captain's panel
+   and everything else stay request-only.
 
 ### 7.3 Code map
 
@@ -688,21 +737,25 @@ preconditions, side effects, and failure modes.
   translation. Its per-request timeout defaults to 10 s and is configurable
   via `FG_TIMEOUT` / `--timeout`; FlightGear only services HTTP in its main
   loop, so a CPU-starved sim answers slowly and the client must be patient.
+  `screenshot()` fetches canvas PNGs on a dedicated short-lived client
+  (Mongoose leaves the shared pool poisoned — §10).
 - Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`, `FLAP_PATHS`,
-  `GEAR_PATHS`, `SITUATION_PATHS` (plus the flap/gear lever and button-call
-  maps in their sections).
+  `GEAR_PATHS`, `SITUATION_PATHS`, `ROUTE_PATHS` (plus the flap/gear lever,
+  button-call, and EFIS maps in their sections).
 - Adapter helpers: `_require_fcu`, `_fcu_snapshot`, `_radio_snapshot`,
   `_flap_snapshot`, `_flap_selection_matches`, `_gear_snapshot`,
-  `_situation_snapshot`, `_baro_readback`, `_sim_paused`, `_ap_state_tuple`,
+  `_situation_snapshot`, `_route_snapshot`, `_efis_paths`,
+  `_efis_side_snapshot`, `_efis_snapshot`, `_efis_overlay_label`,
+  `_baro_readback`, `_sim_paused`, `_ap_state_tuple`,
   `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
   `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
   `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_vertical_mode`,
   `set_baro`, `set_course`, `set_autobrake`, `set_parking_brake`,
-  `set_speedbrake`.
-- Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation and pause
-  semantics) and `tests/test_fg_pm.py` (76 tests, plain asyncio runner —
-  see §9.1 for the policy).
+  `set_speedbrake`, `set_efis_nd`, `get_nd_image`.
+- Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation, pause
+  semantics, and a /screenshot endpoint) and `tests/test_fg_pm.py`
+  (91 tests, plain asyncio runner — see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -711,6 +764,17 @@ FastMCP notes for maintainers:
 - FastMCP 4.x uses `await mcp.list_tools()` in tests, not `get_tools()`.
 - `mcp.run(transport="streamable-http", ...)` works in 2.x and 4.x.
 - `fastmcp.exceptions.ToolError` is the error type.
+- `Image` (the tool-result image helper) is imported from
+  `fastmcp.utilities.types` in 4.2.7 — it is not re-exported from the
+  top-level `fastmcp` package.
+- A tool returning a **list** mixes content blocks: `Image` items become
+  `ImageContent`, everything else is JSON-serialized into a `TextContent`.
+  `[Image(data=png, format="png"), {...telemetry...}]` is exactly two
+  blocks — the picture for vision models, the numbers for everyone.
+- The in-memory `Client(fg_pm.mcp)` used in tests runs the server
+  lifespan; its cleanup closes the module's FG link. Tests using it must
+  restore a fresh `FgLink` afterward (see
+  `test_get_nd_image_serializes_to_image_and_text_blocks`).
 - In OpenCode, tool names use the normalized server name (`a320-pm` becomes
   `a320_pm`). In this session's Code Mode catalog the actual path is
   `tools["a320-pm"].get_state()`.
@@ -727,6 +791,9 @@ FastMCP notes for maintainers:
 - Could not select HDG (AP/FD off).
 - Speed/heading/altitude/radio/mode readback mismatch.
 - Invalid range or transponder code.
+- Invalid EFIS mode/range/overlay/navaid or a bad `set_efis_nd` request
+  (rejected whole, before any write).
+- Screenshot failures: bad canvas index, non-PNG response, FG unreachable.
 
 ---
 
@@ -807,9 +874,25 @@ Verify with `opencode mcp list` (expect `✓ a320-pm connected`) or `/mcps`.
 
 Code changes are **not** picked up by a running MCP process. Reconnect/reload
 the server after editing `fg_pm.py`. Re-writing identical config (e.g. re-running
-`opencode mcp add`) may **not** restart the process; toggling the entry's
-`disabled` field on and then off in the config file reliably forces a fresh
-process (verified 2026-12-09).
+`opencode mcp add`) may **not** restart the process.
+
+**The bounce procedure** (verified 2026-12-09): add `"disabled": true,` to the
+`a320-pm` entry, save, wait a moment, remove the same line, save. A fresh
+process spawns with the new code. Do it exactly this way:
+
+```jsonc
+"a320-pm": {
+  "type": "local",
+  "disabled": true,   // ADD to tear down; REMOVE to reload. That's the bounce.
+  "command": [ ... ],
+  ...
+}
+```
+
+Never delete the whole server block to force a restart — the round-trip
+destroys the entry content, and a failed edit mid-way leaves the server
+missing (a post-purge session did this on 2026-12-15; it happened to work,
+but the `disabled` toggle is the safe, documented path).
 
 ### 8.5 Ground test
 
@@ -911,14 +994,19 @@ after every change:
   lever latch (`controls.gearDown`), the flap 1+F flip-flop edges, the
   APPR/LOC arm/disarm branches, the autopilot FBW gate, the autobrake
   preconditions, `toggleSTD`/`toggleSTDIESI`, and the transponder panel.
-  Mock precondition knobs (`/mock/wp-valid`, `/mock/crz-set`,
-  `/mock/cost-index-set`, `/mock/fbw-ok`) let tests exercise failure
-  paths.
-- `tests/test_fg_pm.py` — 76 tests over all 18 tools: happy paths, every
+  It also seeds the EFIS panels and route-manager waypoints, and serves
+  `/screenshot` (a 1x1 PNG for canvas indices 9/10, 404 otherwise,
+  recording the last index requested). Mock precondition knobs
+  (`/mock/wp-valid`, `/mock/crz-set`, `/mock/cost-index-set`,
+  `/mock/fbw-ok`) let tests exercise failure paths.
+- `tests/test_fg_pm.py` — 91 tests over all 20 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
-  and the unreachable-FlightGear error. Plain asyncio runner; stdlib mock;
-  no new dependencies; exits non-zero on failure.
+  the EFIS panel round-trips (including the not-half-applied guarantee
+  and paused-sim writes), the ND image contract (canvas-index side
+  mapping, ImageContent + TextContent blocks through the real FastMCP
+  client), and the unreachable-FlightGear error. Plain asyncio runner;
+  stdlib mock; no new dependencies; exits non-zero on failure.
 
 **POLICY: the suite is part of every change.** New tools, improvements,
 and especially bug fixes — including bugs found live in the simulator —
@@ -979,6 +1067,26 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Sim time is not wall time.** The flight clock lives at
+  `/sim/time/gmt` (sim UTC date-time, e.g. `2026-12-14T21:10:50`),
+  `/sim/time/gmt-string` (`21:10:50`), and `/sim/speed-up` (rate
+  multiplier; fractional rates like 1/16 exist). It **freezes while
+  paused** and advances faster at high sim rates — verified live
+  2026-12-15: with the sim paused, two reads 3 s apart kept
+  `gmt` at 21:10:50 while `/sim/time/real/*` (wall clock) advanced.
+  Route-manager ETAs are on this clock: the live sim read 21:10:50Z
+  with the TO waypoint ETA 21:11Z. `/sim/time/elapsed-sec` is sim
+  seconds since start; `/sim/time/warp` is the sim-minus-real offset.
+  Any future `get_changes(since)` event sequencing must key on sim
+  time, not wall time.
+- **`/screenshot` poisons pooled keep-alive connections.** FG 2024.1.6's
+  Mongoose 5.5 frames the screenshot response chunked, and the pooled
+  connection is left unread: the *next* request on the same socket dies
+  with `illegal status line: b'0'` (the chunk terminator). Found live
+  2026-12-15 when `get_nd_image` broke every property read after the
+  first capture. `FgLink.screenshot()` therefore uses a dedicated
+  short-lived client (keep-alive disabled) and never touches the shared
+  pool. Never fetch `/screenshot` through the shared client.
 - **Nasal namespace prefixes matter for `/run.cgi`.** Aircraft Nasal
   files load into named modules — `<core>`, `<fcu>`, `<fmgc>`, `<atc>`,
   `<systems>` in A320-main.xml — and each module tag becomes a global
@@ -991,7 +1099,8 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   with the statement name. When adding a new Nasal call, verify the
   module tag in A320-main.xml and prefix accordingly. Live-verified
   prefixes: `fcu.FCUController.*`, `fmgc.*`, `atc.*`, `controls.*`
-  (FG built-in), `systems.*` (same pattern, not yet live-tested),
+  (FG built-in), `systems.*` (live-tested 2026-12-15: the autobrake tool
+  armed and verified after the namespace fix),
   `core.*`.
 - **Pause freezes the FDM, not the API.** While paused, FlightGear still
   services HTTP/telnet and executes Nasal, but JSBSim FCS property rules
@@ -1218,6 +1327,48 @@ Ordered by value and risk:
   mock to reject un-namespaced calls (500 with the statement name — the
   existing `test_set_baro_std` is now the regression test), and
   documented the namespace mechanism in §6.10 and §10.
+- **2026-12-15** — EFIS/ND package (flash's design, GLM build), 18 -> 20
+  tools, suite 76 -> 91:
+  - `set_efis_nd` — one side's EFIS panel (FO default): mode (native
+    strings, Airbus names in the docstring), range, overlays by panel
+    label, VOR/ADF selectors (-1/0/1 encoding verified live). Whole
+    request validated before any write; readback-verified; works while
+    paused (direct property writes, and the ND re-renders while paused —
+    verified live).
+  - `get_nd_image` — the project's first image-returning tool: ND PNG
+    (canvas 9 = Captain, 10 = FO, proven live by flipping the FO range
+    ring) as MCP ImageContent plus a TextContent telemetry block (panel
+    settings, TO/next waypoint from the route manager — ident property
+    is `id`, not `ident`).
+  - `get_state` grew an `efis` block (both panels) and situation.route
+    became full waypoint telemetry.
+  - Live bug found and fixed: `/screenshot` responses poison pooled
+    keep-alive connections (Mongoose chunked framing leaves the socket
+    unread; the next request dies with `illegal status line: b'0'`).
+    `FgLink.screenshot()` now uses a dedicated short-lived client.
+    Documented in §10.
+  - FastMCP image notes in §7.3: `Image` from
+    `fastmcp.utilities.types`, list-return block mixing, the in-memory
+    Client lifespan gotcha.
+- **2026-12-15** — Autobrake live-tested by Bob after the namespace fix:
+  `systems.Autobrake.arm_autobrake()` arms and verifies on the live
+  aircraft. Every Nasal namespace pattern the tools use is now
+  live-confirmed. `get_state` gained `sim.time` — the sim clock under
+  native FG naming (`/sim/time/gmt` date-time, `gmt-string` HH:MM:SS
+  Zulu, `/sim/speed-up` rate multiplier). It is flight time, not wall
+  time: frozen while paused, rate-scaled, and the same time base as
+  route-manager ETAs (verified live: 21:10:50Z clock against a 21:11Z
+  TO waypoint). Groundwork for the `get_changes(since)` roadmap item,
+  which must sequence events on sim time. Suite stays 91/91 with new
+  time-block assertions.
+- **2026-12-15** — CRM refinement (Bob's call): the FO's ND panel is the
+  PM's own display. The PM may set its mode, range, overlays, and navaid
+  selectors at discretion to monitor the PF's commanded maneuvers,
+  announcing significant changes in callouts. The Captain's panel and
+  every other control remain strictly request-only. Updated the server
+  INSTRUCTIONS block, the `set_efis_nd` docstring, §7.1, §7.2 rule 7,
+  and the README — matching the real aircraft, where each pilot's EFIS
+  panel drives only their own ND.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
