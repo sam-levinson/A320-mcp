@@ -355,7 +355,10 @@ class MockFG:
                 # FD/AP; on the ground it runs the arm path instead.
                 if not fd_or_ap or bool(p["/fdm/jsbsim/position/wow"]):
                     return 9
-                return int(p["/it-autoflight/input/lat"])
+                lat_in = int(p["/it-autoflight/input/lat"])
+                # setLatMode(3) engages HDG HLD through output 0 with
+                # FMA "HDG" (FMGC-b.nas) — identical engagement to mode 0.
+                return 0 if lat_in == 3 else lat_in
             if name == "vert":
                 # The input/vert listener: engage only airborne with
                 # FD/AP; on the ground it runs the arm path instead.
@@ -573,7 +576,25 @@ class MockFG:
             if p["/mock/wp-valid"]:
                 p["/it-autoflight/input/lat"] = 1
         elif fn == "HDGPull":
-            p["/it-autoflight/input/lat"] = 0
+            # FCU.nas HDGPull: HDG_HLD (3) when already engaged in HDG or
+            # the heading window is dashed (managed); HDG (0) otherwise.
+            # Mode 3 also syncs the target to the current heading
+            # (syncHdg in FMGC-b.nas) — the tool overwrites it right
+            # after. Found live by the flash PM 2026-12-15.
+            out_lat = self.resolve("/it-autoflight/output/lat")
+            if out_lat == 0 or not bool(p["/it-autoflight/custom/show-hdg"]):
+                p["/it-autoflight/input/lat"] = 3
+                p["/it-autoflight/input/hdg"] = int(
+                    round(
+                        float(
+                            p[
+                                "/instrumentation/heading-indicator/indicated-heading-deg"
+                            ]
+                        )
+                    )
+                ) % 360
+            else:
+                p["/it-autoflight/input/lat"] = 0
         elif fn == "TRKFPA":
             p["/it-autoflight/custom/trk-fpa"] = not bool(
                 p["/it-autoflight/custom/trk-fpa"]

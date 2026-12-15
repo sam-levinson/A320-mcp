@@ -680,7 +680,7 @@ Verified live 2026-12-15 (sim paused, in flight to KRDU) plus
 | --- | --- | --- |
 | `get_state` | `()` | Snapshot of sim (aircraft, paused flag, **sim clock**: `time.gmt` date-time, `time.gmt_string` HH:MM:SS Zulu, `time.speed_up` rate — flight time, not wall time; route-manager ETAs use it), flight, situation (fuel, baro, QNH, wind, parking brake, autobrake, speedbrake, route telemetry: TO/next waypoint, distance remaining), **efis (both panels: mode, range, overlays, navaid selectors)**, FCU, AP/FMA, radios (frequencies, courses, transponder), warnings. Every setting tool's state is visible here. |
 | `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
-| `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls, verifies HDG mode, writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
+| `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls; accepts HDG 0 or HDG_HLD 3 — both engage as HDG, per FCU.nas; writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
 | `tune_radio` | `(kind="com"|"nav", radio, mhz)` | COM1–3 or NAV1–2 active frequency; validates ranges; verifies. |
 | `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
@@ -1036,7 +1036,15 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
 - **`HDGPush` is a silent no-op** unless AP/FD is engaged and a valid active
   waypoint exists. Verify `input/lat == 1`.
 - **`HDGPull` requires AP/FD.** Without it, the mode may not change; the tool
-  raises if `input/lat` is not 0 afterward.
+  raises if `input/lat` is not 0 or 3 afterward. **HDGPull's result depends on
+  the prior state** (FCU.nas): leaving managed guidance (dashed window) or
+  re-pulling while engaged in HDG selects HDG_HLD (`input/lat` 3); pulling
+  from another engaged mode with the window showing selects HDG
+  (`input/lat` 0). Both engage identically — `output/lat` 0, FMA "HDG" — and
+  mode 3 additionally syncs the target to the current heading (which the
+  tool then overwrites). Found live by the flash PM on orbit entry from NAV,
+  2026-12-15; verified in FCU.nas `HDGPull` and FMGC-b.nas `setLatMode(3)`.
+  Never assert a single lat value after HDGPull.
 - **Do not write `input/kts`/`input/mach` in managed mode** expecting it to
   stick. `ManagedSPD` rewrites them every 0.25 s. Use previews or pull first.
 - **Do not confuse `kts-show`/`mach-show` with `kts-display`/`mach-display`.**
@@ -1369,6 +1377,20 @@ Ordered by value and risk:
   INSTRUCTIONS block, the `set_efis_nd` docstring, §7.1, §7.2 rule 7,
   and the README — matching the real aircraft, where each pilot's EFIS
   panel drives only their own ND.
+- **2026-12-15** — Flash's second live catch, on orbit entry: `set_heading`
+  failed after `HDGPull()` because the tool asserted `input/lat == 0`, but
+  leaving managed guidance selects HDG_HLD (`input/lat` 3). Flash's
+  one-line fix (`lat_mode not in (0, 3)`) accepted after source
+  verification (FCU.nas `HDGPull` branches on the window state;
+  FMGC-b.nas `setLatMode(3)` syncs the target then engages through
+  `output/lat` 0 with FMA "HDG") and live confirmation (mid-orbit read:
+  input 3, output 0, FMA HDG, aircraft steering toward the target — mode
+  3 follows `input/hdg`). Completed per the test policy: the mock's
+  `HDGPull` now implements the real conditional (dashed window or
+  already-HDG → 3 with target sync; otherwise → 0), the output
+  derivation maps 3 → engaged 0, `test_set_heading_selected` asserts the
+  dashed-window branch, and a new test covers the showing-window branch.
+  Suite 92/92.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

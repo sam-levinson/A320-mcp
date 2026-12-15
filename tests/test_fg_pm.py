@@ -178,10 +178,37 @@ async def test_set_speed_errors(mock):
 
 
 async def test_set_heading_selected(mock):
+    airborne(mock)
+    mock.set_prop(
+        "/instrumentation/heading-indicator/indicated-heading-deg", 280.0
+    )
     r = await fg_pm.set_heading(degrees=90, mode="selected")
     h = r["fcu"]["heading"]
     assert h["deg"] == 90
+    # From the dashed window (managed), HDGPull selects HDG_HLD
+    # (input lat 3), engaged as HDG — found live by the flash PM on
+    # orbit entry, 2026-12-15.
+    assert h["lat_mode"] == 3
+    assert h["lat_engaged"] == 0
+    assert r["fcu"]["fma"]["lat"] == "HDG"
+
+
+async def test_set_heading_selected_from_showing_window_is_hdgsel(mock):
+    # The other HDGPull branch (FCU.nas): engaged in a non-HDG mode with
+    # the window showing a value (e.g. the managed preview) selects
+    # HDG (input lat 0).
+    airborne(mock)
+    mock.set_prop(
+        "/instrumentation/heading-indicator/indicated-heading-deg", 280.0
+    )
+    mock.set_prop("/it-autoflight/input/lat", 1)  # NAV engaged
+    mock.set_prop("/it-autoflight/custom/show-hdg", True)
+    r = await fg_pm.set_heading(degrees=100, mode="selected")
+    h = r["fcu"]["heading"]
+    assert h["deg"] == 100
     assert h["lat_mode"] == 0
+    assert h["lat_engaged"] == 0
+    assert r["fcu"]["fma"]["lat"] == "HDG"
 
 
 async def test_set_heading_managed(mock):
@@ -1043,6 +1070,7 @@ TESTS = [
     test_set_speed_managed_unavailable,
     test_set_speed_errors,
     test_set_heading_selected,
+    test_set_heading_selected_from_showing_window_is_hdgsel,
     test_set_heading_managed,
     test_set_heading_managed_unavailable,
     test_set_altitude_rounds_and_clamps,

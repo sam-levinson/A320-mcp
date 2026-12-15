@@ -659,11 +659,16 @@ async def set_heading(
 
     target = int(round(degrees)) % 360
 
-    # HDGPull both leaves managed guidance and, if already in HDG, syncs to the
-    # current heading. Either way we set the requested target immediately after.
+    # HDGPull selects HDG_HLD (input lat 3) when leaving managed guidance
+    # (dashed window) or when already engaged in HDG, and HDG (lat 0)
+    # otherwise. Both engage as HDG on the FMA (output lat 0); mode 3
+    # additionally syncs the target to the current heading, which we
+    # overwrite immediately after. Found live by the flash PM on orbit
+    # entry from NAV (2026-12-15); verified in FCU.nas HDGPull and
+    # FMGC-b.nas setLatMode(3).
     await FG.nasal("fcu.FCUController.HDGPull();")
     lat_mode = await FG.value("/it-autoflight/input/lat")
-    if lat_mode != 0:
+    if lat_mode not in (0, 3):
         raise ToolError(
             f"could not select HDG (lat mode is {lat_mode}); "
             "check that the AP or FD is engaged"
