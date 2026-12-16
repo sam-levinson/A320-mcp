@@ -1,0 +1,42 @@
+{
+  "title": "TAKE OFF",
+  "page": "1/1",
+  "arrows": { "left": false, "right": false, "up": false, "down": false },
+  "lines": [
+    {
+      "index": 1,
+      "left":   { "lsk": "LSK1L", "label": "V1",       "value": "[ ]",     "color": "amber" },
+      "center": {                 "label": "FLP RETR", "value": "F=146",   "color": "green" },
+      "right":  { "lsk": "LSK1R", "label": "RWY",      "value": "09L",     "color": "green" }
+    },
+    {
+      "index": 2,
+      "left":   { "lsk": "LSK2L", "label": "VR",       "value": "[ ]",     "color": "amber" },
+      "center": {                 "label": "SLT RETR", "value": "S=190",   "color": "green" },
+      "right":  { "lsk": "LSK2R", "label": "TO SHIFT", "value": "[M][ ]*", "color": "cyan" }
+    },
+    {
+      "index": 3,
+      "left":   { "lsk": "LSK3L", "label": "V2",       "value": "[ ]",     "color": "amber" },
+      "center": {                 "label": "CLEAN",    "value": "0=202",   "color": "green" },
+      "right":  { "lsk": "LSK3R", "label": "FLAPS/THS","value": "[  ]/[  ]","color": "cyan" }
+    },
+    {
+      "index": 4,
+      "left":   { "lsk": "LSK4L", "label": "TRANS ALT",     "value": "18000",     "color": "cyan" },
+      "right":  { "lsk": "LSK4R", "label": "FLEX TO TEMP", "value": "[  ]°",     "color": "cyan" }
+    },
+    {
+      "index": 5,
+      "left":   { "lsk": "LSK5L", "label": "THR RED/ACC",  "value": "1500/1500", "color": "cyan" },
+      "right":  { "lsk": "LSK5R", "label": "ENG OUT ACC",  "value": "1500",      "color": "cyan" }
+    },
+    {
+      "index": 6,
+      "left":   { "lsk": "LSK6L", "label": "UPLINK",        "value": "<TO DATA",  "color": "white" },
+      "right":  { "lsk": "LSK6R", "label": "NEXT",          "value": "PHASE>",    "color": "white" }
+    }
+  ],
+  "scratchpad": "AOC ACT F-PLN UPLINK",
+  "text": "        TAKE OFF        \nV1      FLP RETR     RWY\n[ ]      F=146       09L\nVR      SLT RETR TO SHIFT\n[ ]      S=190   [M][ ]*\nV2        CLEAN FLAPS/THS\n[ ]      0=202   [  ]/[  ]\nTRANS ALT    FLEX TO TEMP\n18000                [  ]°\nTHR RED/ACC   ENG OUT ACC\n1500/1500            1500\nUPLINK               NEXT\n<TO DATA           PHASE>\nAOC ACT F-PLN UPLINK"
+}

@@ -1,0 +1,45 @@
+{
+  "title": "FROM",
+  "page": "14",
+  "arrows": { "left": true, "right": true, "up": false, "down": false },
+  "lines": [
+    {
+      "index": 1,
+      "left":   { "lsk": "LSK1L", "label": "",        "value": "KPHL09L", "color": "green" },
+      "center": {                 "label": "TIME",    "value": "-----",   "color": "white" },
+      "right":  { "lsk": "LSK1R", "label": "SPD/ALT", "value": "---/ 36", "color": "green" }
+    },
+    {
+      "index": 2,
+      "left":   { "lsk": "LSK2L", "label": "",        "value": "OOD",        "color": "green" },
+      "center": {                 "label": "BRG201°", "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK2R", "label": "14NM",    "value": "---/------", "color": "white" }
+    },
+    {
+      "index": 3,
+      "left":   { "lsk": "LSK3L", "label": "",        "value": "TEBEE",      "color": "green" },
+      "center": {                 "label": "TRK200°", "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK3R", "label": "8NM",     "value": "---/------", "color": "white" }
+    },
+    {
+      "index": 4,
+      "left":   { "lsk": "LSK4L", "label": "",        "value": "HAYDO",      "color": "green" },
+      "center": {                 "label": "",        "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK4R", "label": "18NM",    "value": "---/------", "color": "white" }
+    },
+    {
+      "index": 5,
+      "left":   { "lsk": "LSK5L", "label": "",        "value": "TRPOD",      "color": "green" },
+      "center": {                 "label": "",        "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK5R", "label": "52NM",    "value": "---/------", "color": "white" }
+    },
+    {
+      "index": 6,
+      "left":   { "lsk": "LSK6L", "label": "DEST",    "value": "KRDU23L",    "color": "white" },
+      "center": {                 "label": "TIME",    "value": "----",       "color": "white" },
+      "right":  { "lsk": "LSK6R", "label": "DIST EFOB","value": "312  --.-",  "color": "white" }
+    }
+  ],
+  "scratchpad": "NOT ALLOWED",
+  "text": "     FROM          14 <->\n          TIME    SPD/ALT\nKPHL09L  -----   ---/  36\n       BRG201°       14NM\nOOD      ----- ---/------\n       TRK200°        8NM\nTEBEE    ----- ---/------\n                     18NM\nHAYDO    ----- ---/------\n                     52NM\nTRPOD    ----- ---/------\nDEST      TIME  DIST EFOB\nKRDU23L   ----   312 --.-\nNOT ALLOWED"
+}

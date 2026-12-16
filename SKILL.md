@@ -642,7 +642,11 @@ placeholder-group visibility is the single gate for "[ ]" synthesis.
 The glyph capture rule: record `stroke` as well as `fill` for glyph
 elements; visibility is parent-gated, never fill-based.
 
-Do not add MCDU tools until the FCU/radio toolset is stable.
+**Build status (2026-12-16):** the FCU/radio/EFIS toolset is stable
+and the MCDU research is complete — `get_mcdu_text` is fully
+specified and de-risked, ready to build on the `mcdu-tools` branch.
+Reference output examples (the flash PM's annotated JSON for INIT A,
+PERF TO, F-PLN, and F-PLN-TMPY/OVFY) live in `examples/mcdu-*.json`.
 
 ### 6.9 Flaps
 

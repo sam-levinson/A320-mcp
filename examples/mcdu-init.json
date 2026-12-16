@@ -1,0 +1,39 @@
+{
+  "title": "INIT",
+  "page": "1/1",
+  "arrows": { "left": true, "right": true, "up": false, "down": false },
+  "lines": [
+    {
+      "index": 1,
+      "left":  { "lsk": "LSK1L", "label": "CO RTE",       "value": "NONE",       "color": "cyan" },
+      "right": { "lsk": "LSK1R", "label": "FROM/TO",      "value": "KPHL/KRDU",  "color": "cyan" }
+    },
+    {
+      "index": 2,
+      "left":  { "lsk": "LSK2L", "label": "ALTN/CO RTE",  "value": "KGSO",       "color": "cyan" },
+      "right": { "lsk": "LSK2R", "label": "",             "value": "",           "color": "white" }
+    },
+    {
+      "index": 3,
+      "left":  { "lsk": "LSK3L", "label": "FLT NBR",      "value": "14",         "color": "cyan" },
+      "right": { "lsk": "LSK3R", "label": "",             "value": "IRS INIT>",  "color": "white" }
+    },
+    {
+      "index": 4,
+      "left":  { "lsk": "LSK4L", "label": "",             "value": "",           "color": "white" },
+      "right": { "lsk": "LSK4R", "label": "",             "value": "WIND>",      "color": "white" }
+    },
+    {
+      "index": 5,
+      "left":  { "lsk": "LSK5L", "label": "COST INDEX",   "value": "20",         "color": "cyan" },
+      "right": { "lsk": "LSK5R", "label": "TROPO",        "value": "43590",      "color": "cyan" }
+    },
+    {
+      "index": 6,
+      "left":  { "lsk": "LSK6L", "label": "CRZ FL/TEMP",  "value": "FL340/-49°", "color": "cyan" },
+      "right": { "lsk": "LSK6R", "label": "GND TEMP",     "value": "15°",        "color": "cyan" }
+    }
+  ],
+  "scratchpad": "AOC ACT F-PLN UPLINK",
+  "text": "          INIT         <->\nCO RTE             FROM/TO\nNONE             KPHL/KRDU\nALTN/CO RTE\nKGSO\nFLT NBR\n14               IRS INIT>\n\n                     WIND>\nCOST INDEX           TROPO\n20                   43590\nCRZ FL/TEMP       GND TEMP\nFL340/-49°             15°\nAOC ACT F-PLN UPLINK"
+}
