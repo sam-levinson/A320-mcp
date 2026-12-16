@@ -416,7 +416,7 @@ properties. COM3 is VHF3 and defaults to data mode
 On the ground the A320 model forces `GROUND` while weight-on-wheels for `ON` or
 `ALTITUDE`. The tool accepts `GROUND` as a valid readback for those requests.
 
-### 6.8 MCDU (future)
+### 6.8 MCDU
 
 The A320 Web MCDU demonstrates the pattern:
 
@@ -431,6 +431,216 @@ property/text-based: source-dive `Nasal/MCDU/MCDU.nas` (and `MCDU-lines`
 canvas Nasal) for page-state properties (line texts, title, scratchpad)
 and expose those to the LLM as text. Screenshot reading remains available
 to vision-capable models/clients.
+
+**Text readback (verified live 2026-12-15).** There is no
+`/instrumentation/mcdu/lines` buffer — that node 404s, and
+`Nasal/property-tree-setup.nas` defines only `mcdu{1,2}-on` and
+`mcdu{1,2}-contrast` there (the A3XX MCDU is by Octal450/mattmaring,
+canvas-based). The screen text lives in three layers:
+
+- `/MCDU[0]/`, `/MCDU[1]/` — page state only: `page` (e.g. "STATUS"),
+  `active`, `active-system`, `last-fmgc-page`, `last-atsu-page`.
+- Canvas internals — `/canvas/by-index/18` (MCDU1) and **19** (MCDU2);
+  every `setText` writes a property node. A direct HTTP dump of the tree
+  times out (too large), but Nasal walks it fine.
+- **The clean path** — the `<canvas_mcdu>` Nasal module
+  (`Models/Instruments/MCDU/MCDU.nas`, keyed per unit):
+  `canvas_mcdu.MCDU_1["Simple_Title"].getText()` and siblings
+  `Simple_L1..L6`, `Simple_R1..R6`, `Scratchpad`, `Simple_PageNum`.
+  Verified live: reconstructs the full STATUS page semantically (title,
+  six label/value row pairs, scratchpad showing "GPS PRIMARY", page
+  number "X/X"). The element-name list is the `getKeys()` array at
+  ~line 202 of that file (includes label elements); the literal string
+  "TEXT" is an empty-field SVG placeholder — map to blank. The
+  scratchpad itself is Nasal-side
+  (`mcdu_scratchpad.scratchpads[i].scratchpad`), but its canvas element
+  mirrors it.
+
+**Future `get_mcdu_text` tool design:** a `/run.cgi` snippet walking the
+~30 named elements per unit, mirrored to `/pm/mcdu[i]/...` properties for
+HTTP readback (write-then-read) — a semantic 14-line text interface.
+The 18/19 screenshots stay as the vision-model fallback.
+
+**Full-page readback verified live (2026-12-15, PERF TAKE OFF page):**
+every label/value/prompt on the screen is readable via the named
+elements — left rows pair `Simple_L*n*S` (label) with `Simple_L*n`
+(value), right rows likewise, `Simple_C*` is the center block, and
+`PERFTO_*` are page-specific elements (V1/VR/V2 placeholder groups,
+FE/SE/OE "=" glyphs). Three critical subtleties for the tool:
+
+- **Hidden elements keep stale text.** The PERF TO render hides
+  `Simple_L1..L3` when the V-speeds are unset (`v1-set` false under
+  `/FMGC/internal/`), and they still held the previous page's text.
+  The tool must capture VISIBILITY along with text, or present stale
+  content as if on screen. Canvas `show()`/`hide()` state is the flag.
+- **Value/placeholder gating comes from the FMGC**: `v1-set`,
+  `to-flap-ths-set`, `flex-set`, etc. decide bracket-placeholder vs
+  value rendering — cross-checkable against `/FMGC/internal/*`.
+- **Nasal pitfalls learned the hard way:** there is no try/catch in
+  Nasal; `die()` errors bypass `call()`'s error capture, and member
+  access on canvas Group wrappers raises a fatal die — never touch
+  unknown element types. `call(f, args, me, err)` only catches errors
+  raised INSIDE `f`; argument-evaluation errors (like `el.getText`)
+  escape it. `size()` fails on hashes — use `size(keys(hash))`.
+  `node.getChild(name, index, create)` is not `node.getNode(path,
+  create)` — a two-arg getChild means index 1, returning nil.
+
+**Complete tool data source (verified live 2026-12-15, canvas walk v6):**
+every element node under `/canvas/by-index/texture[18]/group/...` carries
+`id`, `text`, `visible`, and TWO `center` children (x, y) as property
+children — no object access needed at all; a pure property walk with
+`getChild` reads everything. Assembly: sort visible elements by `center`
+y (rows bucket within ~14 px), then x. Verified against Bob's eyes on
+the PERF TO page — matches his sketch exactly, including the
+three-element "F= 146" lines and the label-line/value-line LSK rows.
+
+- **Visibility semantics (calibrated against Bob's eyes, 2026-12-15):**
+  a `visible` flag child exists only where `hide()`/`show()` has been
+  called; absent = inherit from ancestors (default visible).
+  **Visibility is the AND of the element flag and every ancestor
+  flag** — a group hide gates its whole subtree, and an element's own
+  `visible=true` cannot override a hidden ancestor. Verified live:
+  FPLN_FROM carries element flag true under a hidden FPLN group (not
+  rendered), and Simple_PageNum's own flag 0 is real (no "X/X" on the
+  PERF TO screen) — Bob confirmed both by eye. Walk implementation
+  rule: only ever turn visibility OFF going down the tree; never let
+  an element flag switch an inherited-hidden state back on.
+- **Vector glyphs are not text:** the "[   ]" V-speed placeholders and
+  the "<"/">" prompt arrows are drawn shapes — infer them from gating
+  and LSK-prompt semantics.
+- **Stale text in hidden fields:** `Simple_L1..L3` held a previous
+  page's values ("0.5", "5.2/0057", "1.4") while the PERF TO render
+  hid them — visibility filtering is what prevents the tool from
+  reporting phantom V-speeds.
+
+**Page-agnostic acceptance (verified live 2026-12-15):** the F-PLN
+page — busiest in the book (scrolling legs, interleaved BRG/TRK/NM
+sub-labels, group-gated TMPY decorations, uplinked route) —
+reconstructed exactly with zero walk adjustments, verified against
+Bob's eyes. Confirmations: the F-PLN page renders title-less (FROM
+occupies the title row — the walk's "no title" was correct, not a
+miss); `FPLN_Callsign` shows the flight number at top right; the
+`ArrowLeft`/`ArrowRight` elements are the page-scroll arrows at the
+title-row corners (vector glyphs, same class as LSK prompt arrows).
+Two structurally different pages now pass (PERF TO: computed values
+and placeholder gating; F-PLN: scrolling and decorations), supporting
+the determinism argument: the walk mirrors the renderer's input, so
+page-specific tuning should not be needed anywhere.
+
+**INIT A acceptance + color/glyph capture (verified live 2026-12-16):**
+INIT A (fully populated, no brackets) also reconstructed exactly; the
+one correction from Bob's eyes — a blank line between the IRS INIT>
+and WIND> prompts — falls out automatically from the row-band
+structure: the 14-line text block is title line + 6 LSK rows ×
+(label line y≈109+118k, value line y≈160+118k) + scratchpad; empty
+bands render as blank lines. Color is capturable: every element has a
+`fill` child (`rgb(22,153,182)` etc.), and the semantic palette is
+live-readable at `/MCDUC/colors` (wht/grn/blu/amb/yel/mag) — map by
+nearest match, element fills differ from palette by ±1 rounding.
+Verified: all modifiable INIT A values read blu/cyan, labels and
+prompts white, matching the annotated examples exactly. Glyph
+visibility works for all 447 id-bearing elements (text or not):
+ArrowLeft/Right vis=1 on INIT A (confirmed by eye), leg arrows 0,
+PERFTO placeholder groups gated per page — this supplies the
+`arrows` field and enables synthesizing amber "[ ]" placeholders from
+placeholder-group visibility + fill.
+
+**Glyph inventory and semantics (verified live 2026-12-16, ARRIVAL TO
+KRDU page):** NO FCOM glyphs live in text strings — checked all 447
+elements for `←→↑↓Δ*<>`: zero hits. Every glyph is a vector element
+whose visibility the walk reads; the tool always synthesizes the
+Unicode character. The sim reserves the glyph's character cell as a
+leading space in the value text (" ILS05L" + arrow element). Proven
+live: `arrow3L/4L/5L` (arrowsDepArr group) are the ← selection arrows
+on the ARRIVAL page; `Simple_L6_Arrow` is the < on RETURN;
+`ArrowLeft/ArrowRight` are the title-row page tabs. Named glyph
+elements found in source: `WIND_UPDOWN` (slew), `IRSINIT_star` and
+`WIND_INSERT_star` (vertical-revision stars, with show/hide logic).
+FCOM glyph semantics (Bob's documentation) — the tool's mapping
+table, keyed by element family + page context (arrow3L means
+"select" on ARRIVAL pages but leg-slew on F-PLN):
+
+| FCOM glyph | Unicode | Meaning | JSON tag |
+| --- | --- | --- | --- |
+| Selection arrow | `←` `→` | Pressing adjacent LSK activates prompt / selects data | `"action": "select"` |
+| Submenu link | `<` `>` | Pressing adjacent LSK accesses another page | `"action": "page"` |
+| Overfly waypoint | `Δ` | Aircraft will overfly the fixed point | `"overfly": true` |
+| Turn direction | `←` `→` after WPT | Leg requires left/right turn | `"turn": "L"/"R"` |
+| Vertical revision | `*` | Pressing adjacent LSK changes the active situation | `"rev_active": true` |
+| Slew keys | `↑` `↓` | Value increment/decrement or page scroll | `"slew": "up_down"` |
+| Data box | `[ ]` | Mandatory (amber) / optional (cyan) entry | `"entry_box": true` |
+
+Open glyph questions for the build: the PERF TO star next to
+"[M][ ]" (LSK2R) needs its element id looked up the same way as the
+TMPY glyphs below (unnamed group inside a gated parent). The top
+annunciator row (unnamed path glyphs at y≈15) is also glyph-only.
+
+**Overfly Δ and TMPY state (verified live 2026-12-16, F-PLN with a
+pending OVFY revision on TEBEE):**
+
+- **The Δ is text, not a glyph element**: `Simple_L3` reads
+  `"TEBEE@"` — the custom HoneywellMCDU.ttf font renders `@`
+  (U+0040) as the overfly triangle. It comes free in the text layer;
+  the tool translates `@` → `Δ` in waypoint context and emits
+  `"waypoint": {"ident", "overfly": true}`. This is why no rendering
+  logic exists in the MCDU source — the sim writes plain ASCII.
+- **The ← and `*` revision prompts are unnamed groups** (`g4241` at
+  x=41, `g4324` at x=988) nested inside `FPLN_TMPY_group` — they
+  toggle with the group. The TMPY structure: `text3627`/`text3729`
+  ("TMPY" labels, amber), `text3623`/`text3725` ("ERASE"/"INSERT"
+  values, amber), plus the glyph groups — all gated by
+  `FPLN_TMPY_group` visibility, which also yields a
+  `"temporary": true` top-level flag.
+- **Yellow revision color confirmed**: every revised-route element
+  reads `rgb(237,237,0)` (palette `yel`, ±1 rounding) while labels
+  and TIME predictions stay white; prompts are `#bb6100` (palette
+  `amb`). Revised route yellow-until-INSERT/ERASE matches the flash
+  PM's FCOM explanation.
+- Scratchpad empty after the revision consumed the OVFY entry (the
+  walk's missing text node = empty string — handle as `""`).
+- Fifth page state accepted (F-PLN TMPY) with the walk unchanged.
+
+**Header schema (agreed with the flash PM, 2026-12-16):** the F-PLN
+top-right slot is the flight number (`FPLN_Callsign`), not
+pagination — labeling it `page` would mislead an agent. The header
+carries `"flight_number"`, `"page"`, `"page_total"` as separate
+fields, each null when not rendered (`Simple_PageNum` is hidden on
+every page observed so far).
+
+**PERF TO star found (verified live 2026-12-16):** the `*` next to
+"[M][ ]" at LSK2R is `PERFTO_TOSHIFT` at x=988 — named per-field
+glyph elements follow the `PERFTO_<FIELD>` convention
+(`PERFTO_V1/VR/V2` brackets, `PERFTO_TOSHIFT` star, `PERFTO_F/FE/SE/
+OE` prefixes). With this, every FCOM glyph has a verified capture
+mechanism (see the glyph table above). Open build details: the
+star's node reads no `fill` (likely stroke-painted — capture
+`stroke` for glyph elements); nine `fill=none` rects at the PERF TO
+R1 row (`rect4343-4372`, x=870/909/949, y=166) render as nothing
+visible to Bob — confirm and filter `fill=none`-no-stroke elements.
+The scratchpad read empty after the TMPY revision resolved, and the
+`INITB_ZFWCG_S` "/" leak from the first PERF TO walk did not recur
+after the re-render — the walk mirrors renderer state faithfully,
+leaks included.
+
+**Placeholder squares and glyph coordinates (verified live
+2026-12-16, Bob filled V1/VR/V2 = 138/140/145):** the nine rects
+were the V-speed entry squares — children of the `PERFTO_V1/VR/V2`
+groups (`group[9]/group[1..3]`), three stroke-drawn rects per group
+(3 character positions, 39.5 px spacing). Filling the speeds set
+them all `vis=0` and showed "138"/"140"/"145" in cyan via
+Simple_L1-L3, exactly per the render code's gating. Corrections to
+earlier hypotheses: **`fill=none` does not mean invisible** — the
+squares are stroke-painted outlines (and so is the star, hence its
+cyan color, confirmed by Bob as matching the "[M][ ]" text); and
+**nested glyph-element `center` values are local coordinates** under
+transformed parents (the rects read x=870-949 while rendering at the
+left column) — trust text-element centers, and use the parent
+group's center for nested glyphs. The placeholder mechanism is one
+uniform pattern aircraft-wide (identical rect-stroke families under
+group[4] FPLN, group[14], group[15], all correctly gated) —
+placeholder-group visibility is the single gate for "[ ]" synthesis.
+The glyph capture rule: record `stroke` as well as `fill` for glyph
+elements; visibility is parent-gated, never fill-based.
 
 Do not add MCDU tools until the FCU/radio toolset is stable.
 
@@ -1425,6 +1635,107 @@ Ordered by value and risk:
   The mock seeds the frozen property at its real value (98.739103) so a
   regression to the old path fails tests. Suite 92/92. Third flash live
   catch of the day.
+- **2026-12-15** — MCDU text readback researched (Bob's question, flash's
+  14-line buffer hypothesis). No `/instrumentation/mcdu/lines` exists —
+  the A3XX MCDU (Octal450/mattmaring) is canvas-based; that node 404s and
+  property-tree-setup defines only power/contrast there. But the screen
+  text IS readable as text, verified live: the `<canvas_mcdu>` module
+  exposes `MCDU_1["Simple_Title"].getText()` and the full element set
+  (Simple_L1..L6/R1..R6, Scratchpad, PageNum) — reconstructed MCDU1's
+  STATUS page and MCDU2's MENU page semantically. MCDU2 = canvas index
+  19. Canvas internals are property-tree-backed but too large for a
+  direct HTTP dump (times out; Nasal walk required). Findings recorded
+  in §6.8 with the `get_mcdu_text` tool design (write-then-read via
+  /run.cgi, element-name walk). Probe scratch cleaned from the sim tree.
+- **2026-12-15** — Full MCDU page readback proven live on Bob's PERF
+  TAKE OFF page: every label, value, and prompt readable via the named
+  canvas elements (labels `Simple_L*n*S`/`Simple_R*n*S`, values
+  `Simple_L*n`/`Simple_R*n`, center `Simple_C*`, page-specific
+  `PERFTO_*`). Key discovery: hidden elements retain stale text from
+  previous pages — the future tool must capture visibility, not just
+  text. V-speed gating confirmed against `/FMGC/internal/v1-set`.
+  Findings and the Nasal pitfalls (no try/catch; die() uncatchable;
+  call() arg-evaluation escape; size() on hashes; getChild arg order)
+  recorded in §6.8.
+- **2026-12-15** — MCDU readback calibrated against Bob's eyes (PERF
+  TAKE OFF page). His corrections: LSK rows are label-line over
+  value-line (not side-by-side); the center block composes "F= 146"
+  from three elements (PERFTO_F, PERFTO_FE, Simple_C1); the prompt
+  arrows and "[   ]" placeholders are vector graphics. Final walk
+  (v6) captures id/text/visible/center from the property tree alone
+  and reconstructs the screen exactly — visibility propagates from
+  ancestors (absent flag = default visible), with two flag anomalies
+  (PageNum reads hidden but shows; FPLN_FROM reads visible but
+  absent) flagged for FMGC-gating cross-check. §6.8 documents the
+  complete tool data source.
+- **2026-12-15** — Visibility model calibrated against Bob's eyes: he
+  confirmed neither "X/X" nor "FROM" is on the PERF TO screen,
+  proving both tree flags were right and the v6 "anomalies" were my
+  walk bug — an element's `visible=true` must not override a hidden
+  ancestor (FPLN_FROM sits under the hidden FPLN group). Corrected to
+  AND-only propagation (walk v7): the reconstruction now matches the
+  physical screen exactly, 35 visible elements including the composed
+  "F= 146" lines. §6.8 records the calibrated semantics and the walk
+  implementation rule.
+- **2026-12-15** — F-PLN page acceptance test passed with zero walk
+  adjustments (Bob's eyes): scrolling legs (KPHL09L → OOD → TEBEE →
+  HAYDO → TRPOD → KRDU23L after his AOC F-PLN uplink), interleaved
+  BRG/TRK/NM sub-labels, flight number "14" at top right, no title
+  (confirmed — FROM occupies the title row), scroll arrows as vector
+  glyphs. Two structurally different pages now verified exactly;
+  the page-agnostic design holds empirically. §6.8 documents the
+  acceptance.
+- **2026-12-16** — INIT A acceptance passed (Bob's eyes, one
+  correction: the blank line between IRS INIT> and WIND> prompts,
+  which the row-band structure produces automatically). Flash
+  proposed the `get_mcdu_text` output JSON (dual representation:
+  14×24 text block + LSK-mapped fields with per-field color);
+  reviewed and accepted with three live-verified extensions to the
+  walk: `fill` capture (colors map via the live `/MCDUC/colors`
+  palette, nearest-match; every modifiable INIT A value reads
+  cyan, labels white — matching Flash's annotations), all-element
+  glyph visibility (447 id-bearing nodes; ArrowLeft/Right confirmed
+  visible on INIT A), and row-band assembly for the 14-line block.
+  Honesty rules recorded: no invented page numbers, only rendered
+  text. §6.8 documents the structure; `get_mcdu_text` is
+  build-ready.
+- **2026-12-16** — Glyph design agreed with the flash PM (dual:
+  Unicode in the text block + FCOM semantic tags in the structured
+  fields). Verified live on the ARRIVAL TO KRDU page: zero glyphs
+  live in text (all 447 elements checked) — every glyph synthesizes
+  from element visibility; arrow3L/4L/5L are the ← selection arrows,
+  Simple_L6_Arrow the < on RETURN, matching Bob's screen. The FCOM
+  glyph semantics table recorded in §6.8 as the tool's mapping spec.
+  Flight number confirmed as the F-PLN top-right slot (Bob's 3333
+  test). Open build-time lookups: the Δ overfly mechanism (no source
+  logic found) and the PERF TO star element id. Fourth page accepted
+  (ARRIVAL) with the walk unchanged.
+- **2026-12-16** — Δ overfly solved live (Bob drafted an OVFY
+  revision on TEBEE): the triangle is the `@` character (U+0040) in
+  the waypoint text, font-mapped to Δ by HoneywellMCDU.ttf — free in
+  the text layer, no glyph element. The ←ERASE/INSERT* prompts are
+  unnamed groups (g4241/g4324) inside `FPLN_TMPY_group`; the yellow
+  revision state confirmed on all 10 revised-route elements
+  (rgb(237,237,0) = yel) with amber prompts (#bb6100 = amb).
+  `temporary: true` derives from group visibility. Fifth page state
+  (F-PLN TMPY) accepted, walk unchanged. Remaining build-time
+  lookup: the PERF TO star element. §6.8 updated.
+- **2026-12-16** — PERF TO star identified live: `PERFTO_TOSHIFT`
+  (x=988, beside Simple_R2's "[M][ ]") — per-field glyph naming
+  convention `PERFTO_<FIELD>` documented. Glyph inventory complete:
+  every FCOM glyph now has a verified mechanism. Header schema
+  agreed with the flash PM: `flight_number`/`page`/`page_total` as
+  separate null-able fields. Open build details recorded: glyph
+  `stroke` capture, the `fill=none` rect filtering.
+- **2026-12-16** — Placeholder-square mystery closed (Bob's V-speed
+  fill test): the nine rects were the V-speed entry squares —
+  stroke-drawn children of PERFTO_V1/VR/V2, all vis=0 after the
+  fill, values 138/140/145 cyan. `fill=none` ≠ invisible (stroke
+  renders — hence the cyan star too, confirmed by eye); nested
+  glyph centers are local coordinates (use parent group centers).
+  Placeholder synthesis gates on group visibility, one uniform
+  aircraft-wide pattern. No open MCDU questions remain — the
+  `get_mcdu_text` spec is fully verified.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
