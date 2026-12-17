@@ -1289,6 +1289,19 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Never use bare numeric leaf names in property paths.** FG gives
+  numeric path segments INDEX semantics: `getNode("/pm/mcdu/readback/1", 1)`
+  does not create a node named "1" — it creates/addresses an indexed
+  sibling, corrupting the tree. Found live 2026-12-16 when the original
+  `get_mcdu_text` mirror used `/pm/mcdu/readback/1`: the walk's writes
+  landed in an unexpected node, `/json` reads of the path hung, and
+  removing the malformed subtree WEDGED FG's main loop permanently
+  (Bob had to restart fgfs; the flight state was lost). Use name leafs
+  ("left"/"right") — every earlier probe used names and never hit this.
+  Bracketed indices from `addChild` ("e[0]") are fine; only bare
+  numeric segments are the hazard. Cleanup follows the probe-proven
+  pattern: `removeChildren("e")`, never `node.remove()` on written
+  trees.
 - **Generic steam-gauge instrument properties are not modeled in the
   A320-family.** `/instrumentation/heading-indicator/indicated-heading-deg`
   froze at its spawn value (the KPHL departure runway heading, 98.7°) for
@@ -1740,6 +1753,21 @@ Ordered by value and risk:
   Placeholder synthesis gates on group visibility, one uniform
   aircraft-wide pattern. No open MCDU questions remain — the
   `get_mcdu_text` spec is fully verified.
+- **2026-12-16** — `get_mcdu_text` built on the `mcdu-tools` branch:
+  the walk mirrors elements to `/pm/mcdu/readback/{left|right}` and
+  Python assembles the agreed dual JSON (LSK rows with colors,
+  FCOM glyph semantics, overfly `@`→Δ, TMPY state, 14×24 text
+  block). Mock: depth-aware /json reads, walk no-op with seeded
+  mirror fixtures, 5 new tests — suite 97/97. **Live incident during
+  first verification:** the original mirror path used a bare numeric
+  leaf ("/pm/mcdu/readback/1") — FG property paths give numeric
+  segments index semantics, corrupting the tree; reads hung and the
+  cleanup removal WEDGED FG's main loop, forcing an fgfs restart
+  (Bob's flight state lost). Fixed to name leafs plus the
+  probe-proven removeChildren cleanup; the pitfall is recorded in
+  §10 and the incident is the reason the tool reads
+  `readback/{left|right}`. Live verification pending the sim
+  restart.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

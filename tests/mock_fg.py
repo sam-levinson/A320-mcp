@@ -41,6 +41,44 @@ PNG_1PX = base64.b64decode(
     "AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
 
+# MCDU mirror fixtures (the walk's output contract; field keys match
+# what the Nasal walk writes: id, t, vis, fill, stroke, x, y, path).
+# Unit 1: the INIT A page as live-verified 2026-12-16 (V-speeds empty).
+MCDU_INIT_FIXTURE = [
+    {"id": "Simple_Title", "t": "INIT", "vis": 1, "fill": "rgb(255,255,255)", "x": 517.0, "y": 44.0},
+    {"id": "ArrowLeft", "vis": 1, "x": 936.0, "y": 47.0},
+    {"id": "ArrowRight", "vis": 1, "x": 975.0, "y": 47.0},
+    {"id": "Simple_L1S", "t": "CO RTE", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 109.0},
+    {"id": "Simple_R1S", "t": "FROM/TO", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 109.0},
+    {"id": "Simple_L1", "t": "NONE", "vis": 1, "fill": "rgb(22,153,182)", "x": 111.0, "y": 160.0},
+    {"id": "Simple_R1", "t": "KPHL/KRDU", "vis": 1, "fill": "rgb(22,153,182)", "x": 914.0, "y": 160.0},
+    {"id": "Simple_L2S", "t": "ALTN/CO RTE", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 227.0},
+    {"id": "Simple_L2", "t": "KGSO", "vis": 1, "fill": "rgb(22,153,182)", "x": 111.0, "y": 278.0},
+    {"id": "Simple_L3S", "t": "FLT NBR", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 345.0},
+    {"id": "Simple_L3", "t": "14", "vis": 1, "fill": "rgb(22,153,182)", "x": 111.0, "y": 397.0},
+    {"id": "Simple_R3", "t": "IRS INIT ", "vis": 1, "fill": "rgb(255,255,255)", "x": 914.0, "y": 397.0},
+    {"id": "Simple_R4", "t": "WIND ", "vis": 1, "fill": "rgb(255,255,255)", "x": 914.0, "y": 515.0},
+    {"id": "Simple_L5S", "t": "COST INDEX", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 582.0},
+    {"id": "Simple_R5S", "t": "TROPO", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 582.0},
+    {"id": "Simple_L5", "t": "20", "vis": 1, "fill": "rgb(22,153,182)", "x": 111.0, "y": 633.0},
+    {"id": "Simple_R5", "t": "43590", "vis": 1, "fill": "rgb(22,153,182)", "x": 914.0, "y": 633.0},
+    {"id": "Simple_L6S", "t": "CRZ FL/TEMP", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 700.0},
+    {"id": "Simple_R6S", "t": "GND TEMP", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 700.0},
+    {"id": "Simple_L6", "t": "FL340/-49°", "vis": 1, "fill": "rgb(22,153,182)", "x": 111.0, "y": 758.0},
+    {"id": "Simple_R6", "t": "15°", "vis": 1, "fill": "rgb(22,153,182)", "x": 914.0, "y": 758.0},
+    {"id": "Scratchpad", "vis": 1, "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+]
+
+# Unit 2: the MCDU MENU page (live-verified 2026-12-15).
+MCDU_MENU_FIXTURE = [
+    {"id": "Simple_Title", "t": "MCDU MENU", "vis": 1, "fill": "rgb(255,255,255)", "x": 517.0, "y": 44.0},
+    {"id": "Simple_L1", "t": " FMGC", "vis": 1, "fill": "rgb(255,255,255)", "x": 111.0, "y": 160.0},
+    {"id": "Simple_L2", "t": " ATSU", "vis": 1, "fill": "rgb(255,255,255)", "x": 111.0, "y": 278.0},
+    {"id": "Simple_L3", "t": " AIDS", "vis": 1, "fill": "rgb(255,255,255)", "x": 111.0, "y": 397.0},
+    {"id": "Simple_L4", "t": " CFDS", "vis": 1, "fill": "rgb(255,255,255)", "x": 111.0, "y": 515.0},
+    {"id": "Scratchpad", "vis": 1, "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+]
+
 
 class MockFG:
     """A tiny FlightGear: raw properties, derived FCS rules, Nasal actions."""
@@ -256,6 +294,13 @@ class MockFG:
             "/systems/fbw/fmgc/enabled": True,
             "/fdm/jsbsim/gear/unit[1]/WOW": True,
             "/fdm/jsbsim/gear/unit[2]/WOW": True,
+            # MCDU color palette (mirrors the setprop block in the MCDU Nasal)
+            "/MCDUC/colors/wht/r": 1.0, "/MCDUC/colors/wht/g": 1.0, "/MCDUC/colors/wht/b": 1.0,
+            "/MCDUC/colors/grn/r": 0.0509, "/MCDUC/colors/grn/g": 0.7529, "/MCDUC/colors/grn/b": 0.2941,
+            "/MCDUC/colors/blu/r": 0.0901, "/MCDUC/colors/blu/g": 0.6039, "/MCDUC/colors/blu/b": 0.7176,
+            "/MCDUC/colors/amb/r": 0.7333, "/MCDUC/colors/amb/g": 0.3800, "/MCDUC/colors/amb/b": 0.0,
+            "/MCDUC/colors/yel/r": 0.9333, "/MCDUC/colors/yel/g": 0.9333, "/MCDUC/colors/yel/b": 0.0,
+            "/MCDUC/colors/mag/r": 0.6902, "/MCDUC/colors/mag/g": 0.3333, "/MCDUC/colors/mag/b": 0.7541,
             # Mock precondition knobs (not real aircraft properties)
             "/mock/wp-valid": True,
             "/mock/crz-set": True,
@@ -267,6 +312,11 @@ class MockFG:
         self._one_f_enable = 0
         self._auto_sb = 0.0
         self.last_canvasindex = None
+        # Default MCDU mirror fixtures: the walk is no-op'd in the mock,
+        # so its output contract is seeded (INIT A on MCDU1, the MENU
+        # page on MCDU2 — values match the live-verified walks).
+        self.seed_mcdu_mirror("left", MCDU_INIT_FIXTURE)
+        self.seed_mcdu_mirror("right", MCDU_MENU_FIXTURE)
         self._derive_all()
 
     # -- test-side helpers --------------------------------------------------
@@ -277,6 +327,40 @@ class MockFG:
     def get_prop(self, path: str):
         """Resolve like the tools see it: derived paths honor the pause."""
         return self.resolve(path)
+
+    def _children_payload(self, prefix: str, depth: int) -> list:
+        """Children of a container, recursively to `depth` levels."""
+        known = set(self._props) | set(self.DERIVED)
+        names = sorted(
+            {k[len(prefix):].split("/")[0] for k in known if k.startswith(prefix)}
+        )
+        out = []
+        for name in names:
+            child = {"name": name, "value": self.resolve(prefix + name)}
+            if depth > 1:
+                sub = self._children_payload(prefix + name + "/", depth - 1)
+                if sub:
+                    child["children"] = sub
+            out.append(child)
+        return out
+
+    def seed_mcdu_mirror(self, side: str, elements: list) -> None:
+        """Seed /pm/mcdu/readback/{side} as the MCDU walk would write it.
+
+        The mock no-ops the real walk script (it is flight-test-verified
+        live, never emulated here); tests seed its output contract
+        directly. Elements are dicts of field -> value with keys from
+        {id, t, vis, fill, stroke, x, y, path}.
+        """
+        base = f"/pm/mcdu/readback/{side}"
+        for k in [k for k in self._props if k.startswith(base + "/")]:
+            del self._props[k]
+        self._props[f"{base}/status"] = "done"
+        self._props[f"{base}/count"] = len(elements)
+        for i, el in enumerate(elements):
+            for field, value in el.items():
+                if value is not None:
+                    self._props[f"{base}/e[{i}]/{field}"] = value
 
     # -- property resolution -------------------------------------------------
 
@@ -496,6 +580,10 @@ class MockFG:
     # -- nasal ---------------------------------------------------------------
 
     def run_nasal(self, script: str) -> None:
+        # The MCDU walk is flight-test-verified live and never emulated:
+        # no-op it and serve the pre-seeded mirror fixture instead.
+        if script.startswith('var out = props.globals.getNode("/pm/mcdu/readback'):
+            return
         statements = [s.strip() for s in script.split(";") if s.strip()]
         for stmt in statements:
             self._run_statement(stmt)
@@ -727,13 +815,14 @@ class MockFG:
                 self.wfile.write(data)
 
             def do_GET(self):
-                path = unquote(urlsplit(self.path).path)
+                parsed = urlsplit(self.path)
+                path = unquote(parsed.path)
 
                 # ND/MCDU canvas screenshots. The mock serves a 1x1 PNG
                 # for the known ND canvas indices (9 = Captain, 10 = FO,
                 # verified live); anything else is a 404 like FlightGear.
                 if path == "/screenshot":
-                    query = parse_qs(urlsplit(self.path).query)
+                    query = parse_qs(parsed.query)
                     index = query.get("canvasindex", [""])[0]
                     mock.last_canvasindex = index
                     if index in ("9", "10"):
@@ -759,25 +848,17 @@ class MockFG:
                             }
                         ),
                     )
-                prefix = prop + "/"
-                children = sorted(
-                    {
-                        k[len(prefix):].split("/")[0]
-                        for k in known
-                        if k.startswith(prefix)
-                    }
-                )
+                query = parse_qs(parsed.query)
+                try:
+                    depth = max(1, int(query.get("d", ["1"])[0]))
+                except ValueError:
+                    depth = 1
+                children = mock._children_payload(prop + "/", depth)
                 if children:
                     payload = {
                         "path": prop,
                         "name": prop.rstrip("/").rsplit("/", 1)[-1],
-                        "children": [
-                            {
-                                "name": name,
-                                "value": mock.resolve(f"{prefix}{name}"),
-                            }
-                            for name in children
-                        ],
+                        "children": children,
                     }
                     return self._send(200, json.dumps(payload))
                 return self._send(404, "{}")

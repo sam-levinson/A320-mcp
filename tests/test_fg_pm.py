@@ -969,6 +969,237 @@ async def test_route_telemetry_tolerates_missing_route(mock):
 
 
 # ---------------------------------------------------------------------------
+# get_mcdu_text
+# ---------------------------------------------------------------------------
+
+
+async def test_get_mcdu_text_init_page(mock):
+    r = await fg_pm.get_mcdu_text(side="left")
+    assert r["title"] == "INIT"
+    assert r["flight_number"] is None
+    assert r["page"] is None
+    assert r["page_total"] is None
+    assert r["arrows"] == {
+        "left": True, "right": True, "up": False, "down": False,
+    }
+    assert "temporary" not in r
+    assert r["scratchpad"] == ""
+    lines = r["lines"]
+    assert [line["index"] for line in lines] == [1, 2, 3, 4, 5, 6]
+    assert lines[0]["left"] == {
+        "lsk": "LSK1L", "label": "CO RTE", "value": "NONE", "color": "cyan",
+    }
+    assert lines[0]["right"]["value"] == "KPHL/KRDU"
+    assert lines[0]["right"]["color"] == "cyan"
+    assert lines[2]["right"]["value"] == "IRS INIT"
+    # Row 4 left is empty (the blank line Bob verified by eye)
+    assert lines[3]["left"] == {
+        "lsk": "LSK4L", "label": "", "value": "", "color": None,
+    }
+    assert lines[3]["right"]["value"] == "WIND"
+    assert lines[5]["left"]["value"] == "FL340/-49°"
+    assert all("center" not in line for line in lines)
+    # 14 x 24 text block
+    text = r["text"].split("\n")
+    assert len(text) == 14
+    assert all(len(line) == 24 for line in text)
+    assert text[0].strip() == "INIT" or "INIT" in text[0]  # centered, tabs at right
+    assert text[0].rstrip().endswith("<->")
+    assert text[1].startswith("CO RTE")
+    assert text[2].startswith("NONE")
+    assert text[7].strip() == ""  # row 4 label line is blank
+    assert "WIND" in text[8]
+    assert text[13].strip() == ""
+
+
+async def test_get_mcdu_text_menu_page_right_side(mock):
+    r = await fg_pm.get_mcdu_text()  # default side: right (MCDU2)
+    assert r["title"] == "MCDU MENU"
+    assert r["arrows"] == {
+        "left": False, "right": False, "up": False, "down": False,
+    }
+    # Leading spaces are the authentic submenu-prompt indentation
+    assert r["lines"][0]["left"]["value"].strip() == "FMGC"
+    assert r["lines"][1]["left"]["value"].strip() == "ATSU"
+    assert r["lines"][2]["left"]["value"].strip() == "AIDS"
+    assert r["lines"][3]["left"]["value"].strip() == "CFDS"
+
+
+async def test_get_mcdu_text_glyphs_and_placeholders(mock):
+    # A PERF-TO-like page: composed center line, placeholder brackets
+    # with stroke-drawn children, revision star, submenu arrows.
+    elements = [
+        {"id": "Simple_Title", "t": "TAKE OFF", "vis": 1, "fill": "rgb(255,255,255)", "x": 517.0, "y": 44.0},
+        {"id": "Simple_L1S", "t": "V1", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 109.0},
+        {"id": "PERFTO_V1", "vis": 1, "x": 75.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[9]/group[1]"},
+        {"id": "rect4343", "vis": 1, "x": 948.7, "y": 166.0, "fill": "none",
+         "stroke": "rgb(187,97,0)",
+         "path": "/canvas/by-index/texture[18]/group/group[9]/group[1]/path"},
+        {"id": "Simple_C1S", "t": "FLP RETR", "vis": 1, "fill": "rgb(255,255,255)", "x": 516.0, "y": 109.0},
+        {"id": "PERFTO_F", "t": "F", "vis": 1, "fill": "#ffffff", "x": 408.0, "y": 173.0},
+        {"id": "PERFTO_FE", "t": "=", "vis": 1, "fill": "#ffffff", "x": 445.0, "y": 173.0},
+        {"id": "Simple_C1", "t": "146", "vis": 1, "fill": "rgb(13,192,75)", "x": 517.0, "y": 173.0},
+        {"id": "Simple_R2S", "t": "TO SHIFT ", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 227.0},
+        {"id": "Simple_R2", "t": "[M][ ]  ", "vis": 1, "fill": "rgb(22,153,182)", "x": 914.0, "y": 278.0},
+        {"id": "PERFTO_TOSHIFT", "vis": 1, "x": 988.0, "y": 284.0},
+        {"id": "Simple_L6S", "t": "UPLINK", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 700.0},
+        {"id": "Simple_L6", "t": " TO DATA", "vis": 1, "fill": "rgb(255,255,255)", "x": 111.0, "y": 758.0},
+        {"id": "Simple_L6_Arrow", "vis": 1, "x": 33.0, "y": 758.0},
+        {"id": "Simple_R6S", "t": "NEXT", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 700.0},
+        {"id": "Simple_R6", "t": "PHASE ", "vis": 1, "fill": "rgb(255,255,255)", "x": 914.0, "y": 758.0},
+        {"id": "Simple_R6_Arrow", "vis": 1, "x": 991.0, "y": 758.0},
+        {"id": "Scratchpad", "t": "AOC ACT F-PLN UPLINK", "vis": 1,
+         "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+    ]
+    mock.seed_mcdu_mirror("left", elements)
+    r = await fg_pm.get_mcdu_text("left")
+    assert r["title"] == "TAKE OFF"
+    # Placeholder bracket synthesis with amber from the rect strokes
+    l1l = r["lines"][0]["left"]
+    assert l1l["label"] == "V1"
+    assert l1l["value"] == "[ ]"
+    assert l1l["entry_box"] is True
+    assert l1l["color"] == "amber"
+    # Composed center line: three text elements join into "F=146"
+    center = r["lines"][0]["center"]
+    assert center["label"] == "FLP RETR"
+    assert center["value"] == "F=146"
+    assert center["color"] == "green"  # rightmost element (146) colors it
+    # Revision star appended to the TO SHIFT field
+    l2r = r["lines"][1]["right"]
+    assert l2r["label"] == "TO SHIFT"
+    assert l2r["value"] == "[M][ ]*"
+    assert l2r["rev_active"] is True
+    # Submenu arrows with FCOM "page" semantics
+    l6l = r["lines"][5]["left"]
+    assert l6l["value"] == "<TO DATA"
+    assert l6l["action"] == "page"
+    l6r = r["lines"][5]["right"]
+    assert l6r["value"] == "PHASE>"
+    assert l6r["action"] == "page"
+    assert r["scratchpad"] == "AOC ACT F-PLN UPLINK"
+    # No raw element ids leak into the text block
+    assert "PERFTO" not in r["text"]
+    assert "Simple" not in r["text"]
+
+
+async def test_get_mcdu_text_tmpy_and_overfly(mock):
+    elements = [
+        {"id": "FPLN_FROM", "t": "FROM", "vis": 1, "fill": "#ffffff", "x": 176.0, "y": 48.0},
+        {"id": "FPLN_TMPY", "t": "TMPY", "vis": 1, "fill": "#ffff00", "x": 348.0, "y": 55.0},
+        {"id": "FPLN_Callsign", "t": "3333", "vis": 1, "fill": "#ffffff", "x": 744.0, "y": 47.0},
+        {"id": "ArrowLeft", "vis": 1, "x": 936.0, "y": 47.0},
+        {"id": "ArrowRight", "vis": 1, "x": 975.0, "y": 47.0},
+        {"id": "Simple_L3", "t": "TEBEE@", "vis": 1, "fill": "rgb(237,237,0)", "x": 111.0, "y": 397.0},
+        {"id": "Simple_C3S", "t": "TRK200°", "vis": 1, "fill": "rgb(255,255,255)", "x": 516.0, "y": 345.0},
+        {"id": "text3627", "t": "TMPY", "vis": 1, "fill": "#bb6100", "x": 142.0, "y": 700.0},
+        {"id": "text3623", "t": "ERASE", "vis": 1, "fill": "#bb6100", "x": 180.0, "y": 758.0},
+        {"id": "text3729", "t": "TMPY", "vis": 1, "fill": "#bb6100", "x": 882.0, "y": 700.0},
+        {"id": "text3725", "t": "INSERT", "vis": 1, "fill": "#bb6100", "x": 821.0, "y": 758.0},
+        {"id": "FPLN_TMPY_group", "vis": 1, "x": 514.0, "y": 402.0},
+        {"id": "Scratchpad", "vis": 1, "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+    ]
+    mock.seed_mcdu_mirror("left", elements)
+    r = await fg_pm.get_mcdu_text("left")
+    assert r["temporary"] is True
+    assert r["title"] == "FROM TMPY"
+    assert r["flight_number"] == "3333"
+    assert r["arrows"]["left"] is True
+    assert r["arrows"]["right"] is True
+    # The @ character is the font-mapped overfly triangle
+    l3 = r["lines"][2]["left"]
+    assert l3["value"] == "TEBEEΔ"
+    assert l3["waypoint"] == {"ident": "TEBEE", "overfly": True}
+    assert l3["color"] == "yellow"
+    # TMPY revision prompts (unnamed glyphs, synthesized by state)
+    l6l = r["lines"][5]["left"]
+    assert l6l["value"] == "←ERASE"
+    assert l6l["action"] == "erase"
+    assert l6l["label"] == "TMPY"
+    l6r = r["lines"][5]["right"]
+    assert l6r["value"] == "INSERT*"
+    assert l6r["action"] == "insert"
+    assert "←ERASE" in r["text"]
+    assert "INSERT*" in r["text"]
+    assert "FROM TMPY" in r["text"].split("\n")[0]  # centered title line
+
+
+async def test_get_mcdu_text_entry_box_composition(mock):
+    # The unfilled INIT pattern (live-verified 2026-12-16): named
+    # PAGE_Field groups with stroke-drawn rect children. FROM/TO has a
+    # parent group with origin/destination sub-clusters flanking the
+    # slash text; the assembler must dedup ancestors and interleave.
+    elements = [
+        {"id": "Simple_Title", "t": "INIT", "vis": 1, "fill": "rgb(255,255,255)", "x": 517.0, "y": 44.0},
+        {"id": "Simple_L1S", "t": "CO RTE", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 109.0},
+        {"id": "INITA_CoRoute", "vis": 1, "x": 213.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[3]"},
+        {"id": "rect4302", "vis": 1, "x": 870.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[3]/path"},
+        {"id": "Simple_R1S", "t": "FROM/TO", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 109.0},
+        {"id": "Simple_R1", "t": "/", "vis": 1, "fill": "#bb6100", "x": 914.0, "y": 160.0},
+        {"id": "INITA_FromTo", "vis": 1, "x": 821.0, "y": 160.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]"},
+        {"id": "g4310", "vis": 1, "x": 713.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group[1]"},
+        {"id": "rect4312", "vis": 1, "x": 988.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group[1]/path"},
+        {"id": "g4304", "vis": 1, "x": 929.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group"},
+        {"id": "rect4288", "vis": 1, "x": 988.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group/path"},
+        {"id": "Simple_L3S", "t": "FLT NBR", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 345.0},
+        {"id": "INITA_FltNbr", "vis": 1, "x": 174.0, "y": 403.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[4]"},
+        {"id": "rect4375", "vis": 1, "x": 988.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[4]/path"},
+        {"id": "Scratchpad", "t": "GPS PRIMARY", "vis": 1,
+         "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+    ]
+    mock.seed_mcdu_mirror("left", elements)
+    r = await fg_pm.get_mcdu_text("left")
+    # Single box field (CO RTE): plain placeholder, amber from strokes
+    l1l = r["lines"][0]["left"]
+    assert l1l["value"] == "[ ]"
+    assert l1l["entry_box"] is True
+    assert l1l["color"] == "amber"
+    # FROM/TO: slash text interleaved between the two box clusters
+    # (ancestor groups deduped -- exactly two boxes plus the slash)
+    l1r = r["lines"][0]["right"]
+    assert l1r["value"] == "[ ]/[ ]"
+    assert l1r["entry_box"] is True
+    assert l1r["color"] == "amber"
+    # FLT NBR: another single box
+    l3l = r["lines"][2]["left"]
+    assert l3l["value"] == "[ ]"
+    assert l3l["entry_box"] is True
+    assert "[ ]/[ ]" in r["text"]
+
+
+async def test_get_mcdu_text_errors(mock):
+    await expect_tool_error(
+        fg_pm.get_mcdu_text("center"), 'side must be "left" or "right"'
+    )
+    # Walk died mid-way: the mirror status never reached "done"
+    mock.set_prop("/pm/mcdu/readback/left/status", "walking")
+    await expect_tool_error(
+        fg_pm.get_mcdu_text("left"), "did not complete"
+    )
+    # Canvas present but empty
+    mock.seed_mcdu_mirror("right", [])
+    await expect_tool_error(fg_pm.get_mcdu_text("right"), "no MCDU elements")
+    # Mirror missing entirely (walk never ran)
+    for k in [k for k in mock._props if k.startswith("/pm/mcdu/readback/left/")]:
+        del mock._props[k]
+    await expect_tool_error(fg_pm.get_mcdu_text("left"), "mirror is missing")
+
+
+# ---------------------------------------------------------------------------
 # set_vertical_mode (ALT knob open/managed)
 # ---------------------------------------------------------------------------
 
@@ -1146,6 +1377,12 @@ TESTS = [
     test_get_nd_image_invalid_side,
     test_screenshot_bad_canvas_index,
     test_route_telemetry_tolerates_missing_route,
+    test_get_mcdu_text_init_page,
+    test_get_mcdu_text_menu_page_right_side,
+    test_get_mcdu_text_glyphs_and_placeholders,
+    test_get_mcdu_text_tmpy_and_overfly,
+    test_get_mcdu_text_entry_box_composition,
+    test_get_mcdu_text_errors,
     test_set_vertical_mode_open_descent,
     test_set_vertical_mode_open_climb,
     test_set_vertical_mode_managed_descent,
