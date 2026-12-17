@@ -946,6 +946,77 @@ async def test_screenshot_bad_canvas_index(mock):
     await expect_tool_error(fg_pm.FG.screenshot(999), "no canvas index 999")
 
 
+# ---------------------------------------------------------------------------
+# get_pfd_image / get_ecam_image
+# ---------------------------------------------------------------------------
+
+
+async def test_get_pfd_image_right(mock):
+    result = await fg_pm.get_pfd_image("right")
+    image, telemetry = result
+    assert isinstance(image, fg_pm.Image)
+    assert image.data == PNG_1PX
+    content = image.to_image_content()
+    assert content.type == "image"
+    assert content.mime_type == "image/png"
+    assert mock.last_canvasindex == "12"  # PFD1 = FO
+    assert telemetry["side"] == "right"
+    p = telemetry["pfd"]
+    assert p["ias_kt"] == 0.0
+    assert p["heading_deg"] == 280.0
+    assert p["autopilot"] == {"ap1": False, "ap2": False, "athr": False}
+    assert p["baro"]["inHg"] == 29.92
+    assert p["baro"]["hPa"] == 1013
+    assert p["baro"]["std"] is False
+    assert p["baro"]["unit"] == "hPa"
+
+
+async def test_get_pfd_image_left(mock):
+    result = await fg_pm.get_pfd_image(side="left")
+    image, telemetry = result
+    assert mock.last_canvasindex == "11"  # PFD0 = Captain
+    assert telemetry["side"] == "left"
+    assert telemetry["pfd"]["altitude_ft"] == 40.0
+
+
+async def test_get_ecam_image_upper_default(mock):
+    result = await fg_pm.get_ecam_image()
+    image, telemetry = result
+    assert isinstance(image, fg_pm.Image)
+    assert mock.last_canvasindex == "13"  # upperECAM = E/WD
+    assert telemetry["display"] == "upper"
+    e = telemetry["ecam"]
+    assert e["master_warning"] is False
+    assert e["master_caution"] is False
+    assert e["fuel_total_lbs"] == 8500
+
+
+async def test_get_ecam_image_lower(mock):
+    result = await fg_pm.get_ecam_image("lower")
+    image, telemetry = result
+    assert mock.last_canvasindex == "5"  # lowerECAM = SD
+    assert telemetry["display"] == "lower"
+
+
+async def test_get_pfd_ecam_image_errors(mock):
+    await expect_tool_error(
+        fg_pm.get_pfd_image("center"), 'side must be "left" or "right"'
+    )
+    await expect_tool_error(
+        fg_pm.get_ecam_image("middle"), 'display must be "upper" or "lower"'
+    )
+
+
+async def test_get_ecam_image_warning_anchors(mock):
+    mock.set_prop("/ECAM/warnings/master-caution-light", True)
+    mock.set_prop("/consumables/fuel/tank[2]/level-lbs", None)
+    result = await fg_pm.get_ecam_image("upper")
+    telemetry = result[1]
+    assert telemetry["ecam"]["master_caution"] is True
+    assert telemetry["ecam"]["master_warning"] is False
+    assert telemetry["ecam"]["fuel_total_lbs"] == 8000  # center tank missing
+
+
 async def test_route_telemetry_tolerates_missing_route(mock):
     for p in (
         "/autopilot/route-manager/wp[0]/id",
@@ -1519,6 +1590,12 @@ TESTS = [
     test_get_nd_image_serializes_to_image_and_text_blocks,
     test_get_nd_image_invalid_side,
     test_screenshot_bad_canvas_index,
+    test_get_pfd_image_right,
+    test_get_pfd_image_left,
+    test_get_ecam_image_upper_default,
+    test_get_ecam_image_lower,
+    test_get_pfd_ecam_image_errors,
+    test_get_ecam_image_warning_anchors,
     test_route_telemetry_tolerates_missing_route,
     test_get_mcdu_text_init_page,
     test_get_mcdu_text_menu_page_right_side,

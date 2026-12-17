@@ -844,7 +844,7 @@ class MockFG:
                     query = parse_qs(parsed.query)
                     index = query.get("canvasindex", [""])[0]
                     mock.last_canvasindex = index
-                    if index in ("9", "10"):
+                    if index in ("5", "9", "10", "11", "12", "13"):
                         return self._send(200, PNG_1PX, "image/png")
                     return self._send(404, "no such canvas", "text/plain")
 

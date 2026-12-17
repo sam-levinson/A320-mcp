@@ -893,6 +893,18 @@ Verified live 2026-12-15 (sim paused, in flight to KRDU) plus
 `Nasal/property-tree-setup.nas`, `Nasal/Panels/efis.nas`, and
 `Models/Instruments/ND/canvas/ND.nas` of the A320-family repo:
 
+**Display canvas index map (verified live 2026-12-17 by enumerating
+`/canvas/by-index/texture[N]/name`):** 9 = ND1 (Captain), 10 = ND2
+(FO), 11 = PFD0 (Captain), 12 = PFD1 (FO), 13 = upperECAM (E/WD),
+5 = lowerECAM (SD), 18 = MCDU1, 19 = MCDU2. Others: 6-8 = RMP1-3,
+14-15 = Battery, 16 = IESI, 17 = DCDU. All capture via
+`/screenshot?canvasindex=N&type=png` on the dedicated one-shot client
+(the Mongoose keep-alive poisoning pitfall, §10). Both PFDs share one
+baro reference (PFD.nas reads the unindexed
+`/instrumentation/altimeter`, which FG resolves to `[0]`). The lower
+SD's selected system page has no readable property (Emesary-driven,
+Nasal memory, default page `door`) — the screenshot shows it.
+
 - Two independent panels: `/instrumentation/efis[0]` = Captain (left),
   `/instrumentation/efis[1]` = FO (right). No Nasal entry points — the 3D
   panel knobs write these properties directly, so the MCP writes them
@@ -959,6 +971,8 @@ Verified live 2026-12-15 (sim paused, in flight to KRDU) plus
 | `get_nd_image` | `(side="right")` | Captures the ND (canvasindex 9/10) as a PNG and returns two MCP blocks: ImageContent for vision-capable clients, TextContent with the panel settings and route telemetry for everyone. Works while paused. |
 | `get_mcdu_text` | `(side="right")` | Walks the MCDU canvas (pure property reads, no Nasal object access) and returns the screen in the agreed dual JSON: LSK-mapped rows with colors (mapped via the live `/MCDUC/colors` palette), FCOM glyph semantics, `@`→Δ overfly, TMPY state, and the 14×24 text block. Generic entry-box synthesis (any group with rect* children); honest nulls (`flight_number`/`page`). Works while paused. |
 | `press_mcdu_keys` | `(keys, side="right", inter_key_ms=100, settle_ms=500)` | Presses keys via the aircraft's four Nasal handlers (routing per key class, §6.8), expanding non-canonical strings character-by-character. Strict validation before any press: near-miss key-name guard, unsupported-character errors, 22-char scratchpad cap, MENU-page guard (LSK1L first), sequence caps. Delays Python-side. Returns the settled screen plus a `pressed` echo. The FO's MCDU is the PM's unit; navigation is PM responsibility, content stays PF-commanded. |
+| `get_pfd_image` | `(side="right")` | Captures the PFD (canvasindex 11/12) as an image plus text anchors: the six-pack (IAS, Mach, ALT, V/S, magnetic heading), the FMA modes, engaged APs, and the baro reference with its display unit. |
+| `get_ecam_image` | `(display="upper")` | Captures the ECAM (canvasindex 13 upper E/WD, 5 lower SD) as an image plus text anchors: master warning/caution states and the fuel total. The SD's selected page has no property — the image shows it. |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
@@ -1017,11 +1031,11 @@ preconditions, side effects, and failure modes.
   `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_vertical_mode`,
   `set_baro`, `set_course`, `set_autobrake`, `set_parking_brake`,
   `set_speedbrake`, `set_efis_nd`, `get_nd_image`, `get_mcdu_text`,
-  `press_mcdu_keys`.
+  `press_mcdu_keys`, `get_pfd_image`, `get_ecam_image`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation, pause
   semantics, a /screenshot endpoint, and record-only MCDU key
   handlers) and `tests/test_fg_pm.py`
-  (106 tests, plain asyncio runner — see §9.1 for the policy).
+  (112 tests, plain asyncio runner — see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -1265,7 +1279,7 @@ after every change:
   recording the last index requested). Mock precondition knobs
   (`/mock/wp-valid`, `/mock/crz-set`, `/mock/cost-index-set`,
   `/mock/fbw-ok`) let tests exercise failure paths.
-- `tests/test_fg_pm.py` — 106 tests over all 22 tools: happy paths, every
+- `tests/test_fg_pm.py` — 112 tests over all 24 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   the EFIS panel round-trips (including the not-half-applied guarantee
@@ -1849,6 +1863,16 @@ Ordered by value and risk:
   sequences without emulating the MCDU. Suite 106/106. The PM
   instruction set gains the navigation-autonomy norm ("reaching the
   right page is your responsibility").
+- **2026-12-17** — `get_pfd_image` and `get_ecam_image` built
+  (Bob's request during flash's live testing): the full glass-cockpit
+  capture family is complete. Canvas index map verified live by
+  enumerating `/canvas/by-index/texture[N]/name` (§6.14): PFD0=11,
+  PFD1=12, upperECAM=13, lowerECAM=5 — all four captures verified
+  live (60/73/53 KB PNGs). Telemetry anchors: the PFD's six-pack +
+  FMA + engaged APs + baro (both PFDs share one baro reference —
+  PFD.nas reads the unindexed altimeter node); the ECAM's
+  warning/fuel anchors (the SD page has no readable property —
+  Emesary-driven, the image shows it). Suite 112/112, 24 tools.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

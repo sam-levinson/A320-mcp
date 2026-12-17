@@ -258,7 +258,8 @@ modes for explicit targets, because managed targets come from the FMGC.
 
 get_nd_image captures the ND as a screenshot plus text telemetry. If you
 can see images, read the display and cross-check it against the telemetry;
-otherwise rely on the telemetry alone.
+otherwise rely on the telemetry alone. get_pfd_image and get_ecam_image do
+the same for the PFD (left/right) and the ECAM displays (upper/lower).
 
 get_mcdu_text reads either MCDU screen as structured text: LSK rows with
 labels, values, colors (cyan modifiable, amber mandatory, green active,
@@ -2092,6 +2093,143 @@ async def get_nd_image(side: Literal["left", "right"] = "right") -> list[Any]:
         Image(data=png, format="png"),
         {"side": side, "efis": efis, "route": route},
     ]
+
+
+# Display canvas indices, proven live 2026-12-17 by enumerating
+# /canvas/by-index/texture[N]/name (§6.14 has the full map):
+#   9 = ND1 (Captain), 10 = ND2 (FO)
+#   11 = PFD0 (Captain), 12 = PFD1 (FO)
+#   13 = upperECAM (E/WD), 5 = lowerECAM (SD)
+PFD_CANVAS_INDEX = {"left": 11, "right": 12}
+ECAM_CANVAS_INDEX = {"upper": 13, "lower": 5}
+
+# What the PFD shows, as anchor numbers: the six-pack, the FMA, the
+# engaged APs, and the baro reference. The PFDs share one baro
+# reference (both read the unindexed /instrumentation/altimeter node,
+# which FG resolves to [0] -- verified in PFD.nas).
+PFD_TELEMETRY_PATHS = {
+    "ias_kt": "/instrumentation/airspeed-indicator/indicated-speed-kt",
+    "mach": "/instrumentation/airspeed-indicator/indicated-mach",
+    "altitude_ft": "/instrumentation/altimeter/indicated-altitude-ft",
+    "vs_fpm": "/instrumentation/vertical-speed-indicator/indicated-speed-fpm",
+    "heading_deg": "/orientation/heading-magnetic-deg",
+    "fma_lat": "/it-autoflight/text/lat",
+    "fma_spd": "/it-autoflight/text/spd",
+    "fma_vert": "/it-autoflight/text/vert",
+    "ap1": "/it-autoflight/output/ap1",
+    "ap2": "/it-autoflight/output/ap2",
+    "athr": "/it-autoflight/output/athr",
+    "baro_inhg": "/instrumentation/altimeter[0]/setting-inhg",
+    "baro_hpa": "/instrumentation/altimeter[0]/setting-hpa",
+    "baro_std": "/instrumentation/altimeter[0]/std",
+    "baro_unit_left": "/instrumentation/altimeter/inhg-left",
+    "baro_unit_right": "/instrumentation/altimeter/inhg-right",
+}
+
+# What the ECAM displays anchor against: the warning lights and the
+# fuel total. The lower SD's selected page has no readable property
+# (Emesary-driven, Nasal memory) -- the image shows it.
+ECAM_TELEMETRY_PATHS = {
+    "master_warning": "/ECAM/warnings/master-warning-light",
+    "master_caution": "/ECAM/warnings/master-caution-light",
+    "fuel_left_outer": "/consumables/fuel/tank[0]/level-lbs",
+    "fuel_left_inner": "/consumables/fuel/tank[1]/level-lbs",
+    "fuel_center": "/consumables/fuel/tank[2]/level-lbs",
+    "fuel_right_inner": "/consumables/fuel/tank[3]/level-lbs",
+    "fuel_right_outer": "/consumables/fuel/tank[4]/level-lbs",
+}
+
+
+@mcp.tool
+async def get_pfd_image(side: Literal["left", "right"] = "right") -> list[Any]:
+    """Capture the PFD as a PNG screenshot (PM action).
+
+    Args:
+        side: "left" (Captain) or "right" (FO) PFD.
+
+    Returns two blocks: the PFD screenshot as an image for
+    vision-capable clients, and a text block with the displayed
+    values as anchors -- airspeed, Mach, altitude, vertical speed,
+    magnetic heading, the FMA modes, the engaged APs, and the baro
+    reference with its display unit. Text-only clients should rely
+    on get_state, which carries the same numbers.
+    """
+    if side not in PFD_CANVAS_INDEX:
+        raise ToolError('side must be "left" or "right"')
+    png = await FG.screenshot(PFD_CANVAS_INDEX[side])
+    raw = await FG.get_many(PFD_TELEMETRY_PATHS)
+    baro_unit = raw[f"baro_unit_{side}"]
+    return [
+        Image(data=png, format="png"),
+        {
+            "side": side,
+            "pfd": {
+                "ias_kt": raw["ias_kt"],
+                "mach": raw["mach"],
+                "altitude_ft": raw["altitude_ft"],
+                "vs_fpm": raw["vs_fpm"],
+                "heading_deg": raw["heading_deg"],
+                "fma": {
+                    "lat": raw["fma_lat"],
+                    "spd": raw["fma_spd"],
+                    "vert": raw["fma_vert"],
+                },
+                "autopilot": {
+                    "ap1": bool(raw["ap1"]),
+                    "ap2": bool(raw["ap2"]),
+                    "athr": bool(raw["athr"]),
+                },
+                "baro": {
+                    "inHg": raw["baro_inhg"],
+                    "hPa": _hpa_round(raw["baro_hpa"]),
+                    "std": bool(raw["baro_std"]),
+                    "unit": _baro_unit_label(baro_unit),
+                },
+            },
+        },
+    ]
+
+
+@mcp.tool
+async def get_ecam_image(
+    display: Literal["upper", "lower"] = "upper",
+) -> list[Any]:
+    """Capture an ECAM display as a PNG screenshot (PM action).
+
+    Args:
+        display: "upper" (the E/WD -- engine and warning display) or
+            "lower" (the SD -- system display).
+
+    Returns two blocks: the ECAM screenshot as an image for
+    vision-capable clients, and a text block with the master
+    warning/caution states and the fuel total as anchors. The lower
+    SD's selected system page has no readable property -- the image
+    shows it. Text-only clients should rely on get_state.
+    """
+    if display not in ECAM_CANVAS_INDEX:
+        raise ToolError('display must be "upper" or "lower"')
+    png = await FG.screenshot(ECAM_CANVAS_INDEX[display])
+    raw = await FG.get_many(ECAM_TELEMETRY_PATHS)
+    tanks = [
+        raw["fuel_left_outer"],
+        raw["fuel_left_inner"],
+        raw["fuel_center"],
+        raw["fuel_right_inner"],
+        raw["fuel_right_outer"],
+    ]
+    known = [t for t in tanks if t is not None]
+    return [
+        Image(data=png, format="png"),
+        {
+            "display": display,
+            "ecam": {
+                "master_warning": bool(raw["master_warning"]),
+                "master_caution": bool(raw["master_caution"]),
+                "fuel_total_lbs": sum(known) if known else None,
+            },
+        },
+    ]
+
 
 
 # ---------------------------------------------------------------------------
