@@ -1055,6 +1055,11 @@ FastMCP notes for maintainers:
   lifespan; its cleanup closes the module's FG link. Tests using it must
   restore a fresh `FgLink` afterward (see
   `test_get_nd_image_serializes_to_image_and_text_blocks`).
+- Through Code Mode (`execute` + `tools[...]`), a tool returning mixed
+  `[Image, {...}]` blocks arrives as the telemetry dict directly — the
+  image block is routed to the model's vision input (non-vision models
+  get an explicit "cannot read image" notice; verified live 2026-12-17
+  with get_ecam_image). Index the result as the dict, not the raw list.
 - In OpenCode, tool names use the normalized server name (`a320-pm` becomes
   `a320_pm`). In this session's Code Mode catalog the actual path is
   `tools["a320-pm"].get_state()`.
