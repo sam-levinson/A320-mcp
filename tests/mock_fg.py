@@ -124,6 +124,7 @@ class MockFG:
         self._one_f_enable = 0
         self._auto_sb = 0.0
         self.last_canvasindex = None
+        self.mcdu_keys_pressed: list[tuple[str, str, int]] = []
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -301,6 +302,9 @@ class MockFG:
             "/MCDUC/colors/amb/r": 0.7333, "/MCDUC/colors/amb/g": 0.3800, "/MCDUC/colors/amb/b": 0.0,
             "/MCDUC/colors/yel/r": 0.9333, "/MCDUC/colors/yel/g": 0.9333, "/MCDUC/colors/yel/b": 0.0,
             "/MCDUC/colors/mag/r": 0.6902, "/MCDUC/colors/mag/g": 0.3333, "/MCDUC/colors/mag/b": 0.7541,
+            # MCDU unit state (page property drives the MENU-page guard)
+            "/MCDU[0]/page": "INITA",
+            "/MCDU[1]/page": "INITA",
             # Mock precondition knobs (not real aircraft properties)
             "/mock/wp-valid": True,
             "/mock/crz-set": True,
@@ -312,6 +316,7 @@ class MockFG:
         self._one_f_enable = 0
         self._auto_sb = 0.0
         self.last_canvasindex = None
+        self.mcdu_keys_pressed = []
         # Default MCDU mirror fixtures: the walk is no-op'd in the mock,
         # so its output contract is seeded (INIT A on MCDU1, the MENU
         # page on MCDU2 — values match the live-verified walks).
@@ -590,6 +595,20 @@ class MockFG:
 
     def _run_statement(self, stmt: str) -> None:
         p = self._props
+
+        # MCDU key handlers: record the sequence, emulate nothing. The
+        # aircraft's own key behavior is live-test territory; the mock
+        # exists to verify the tool's routing and expansion.
+        m = re.fullmatch(
+            r'mcdu\.(lskbutton|rskbutton|arrowbutton|pagebutton|button)'
+            r'\("([^"]+)", (\d)\)',
+            stmt,
+        )
+        if m:
+            self.mcdu_keys_pressed.append(
+                (m.group(1), m.group(2), int(m.group(3)))
+            )
+            return
 
         m = re.fullmatch(r"fcu\.FCUController\.(\w+)\(\)", stmt)
         if m:

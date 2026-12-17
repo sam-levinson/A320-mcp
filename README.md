@@ -43,6 +43,8 @@ That means the PM uses the **same FCU code path** as the 3D cockpit and the
 | `set_parking_brake` | Set or release; ON refused while airborne |
 | `set_efis_nd` | One side's EFIS panel: ND mode (ROSE LS/VOR/NAV, ARC, PLAN), range ring, overlays (CSTR, WPT, VOR.D, NDB, ARPT, TFC, DME), VOR/ADF navaid selectors. The FO side is the PM's own display (PM's discretion); the Captain's side only on the PF's request |
 | `get_nd_image` | ND screenshot as an image (for vision-capable models) plus text telemetry — TO/next waypoint, distances, bearings |
+| `get_mcdu_text` | Either MCDU as structured text: LSK rows with labels, values, colors (cyan modifiable, amber mandatory, green active, yellow revision), FCOM prompt semantics, overfly waypoints — plus a 14×24 text rendering. The FO's MCDU is the PM's unit |
+| `press_mcdu_keys` | Types and presses on the MCDU (page keys, LSKs, slew keys, scratchpad text) and returns the settled screen. Navigation is the PM's responsibility; entered data stays PF-commanded. Route revisions require explicit PF confirmation before INSERT/ERASE |
 
 Deliberately not implemented: the stick, thrust levers, rudder, and brakes —
 per Airbus CRM the thrust levers permanently belong to the PF. Also not yet:
@@ -218,7 +220,7 @@ the tools call, including the gear lever latch, the 1+F flip-flop, the
 APPR/LOC arm/disarm branches, the autopilot FBW gate, and the autobrake
 arming preconditions. It also seeds the EFIS panels and route waypoints,
 and serves `/screenshot` for the ND capture tests. `tests/test_fg_pm.py`
-exercises all 20 tools: happy paths, every guard and precondition error,
+exercises all 22 tools: happy paths, every guard and precondition error,
 the pause-aware queued-action behaviors, and the ND image contract
 (image + telemetry blocks through the real FastMCP client). No simulator,
 no MCP client, exits non-zero on any failure.

@@ -642,11 +642,56 @@ placeholder-group visibility is the single gate for "[ ]" synthesis.
 The glyph capture rule: record `stroke` as well as `fill` for glyph
 elements; visibility is parent-gated, never fill-based.
 
-**Build status (2026-12-16):** the FCU/radio/EFIS toolset is stable
-and the MCDU research is complete — `get_mcdu_text` is fully
-specified and de-risked, ready to build on the `mcdu-tools` branch.
-Reference output examples (the flash PM's annotated JSON for INIT A,
-PERF TO, F-PLN, and F-PLN-TMPY/OVFY) live in `examples/mcdu-*.json`.
+**Build status (2026-12-17):** `get_mcdu_text` and `press_mcdu_keys`
+are built, live-verified end-to-end, and committed on the
+`mcdu-tools` branch. Reference output examples (the flash PM's
+annotated JSON for INIT A, PERF TO, F-PLN, and F-PLN-TMPY/OVFY) live
+in `examples/mcdu-*.json`.
+
+**press_mcdu_keys entry points (verified live 2026-12-17):** the
+aircraft splits MCDU key handling across FOUR Nasal entry points in the
+`<mcdu>` module; the tool routes per key class and its canonical names
+map to the sim's internal ones:
+
+- `mcdu.button(btn, i)` — scratchpad keys: `A`-`Z`, `0`-`9`, `"DOT"`,
+  `"SLASH"`, `"SP"`, `"PLUSMINUS"`, `"OVFY"` (empty scratchpad only,
+  else NOT ALLOWED), `"CLR"` (dismiss message / backspace one char; on
+  an empty pad types the literal "CLR"), `"LONGCLR"` (empty the pad).
+  **Any unrecognized string sent here is typed literally** — the tool
+  must route exactly and validate before pressing.
+- `mcdu.lskbutton("1".."6", i)` / `mcdu.rskbutton("1".."6", i)`
+- `mcdu.arrowbutton("left"/"right"/"up"/"down", i)`
+- `mcdu.pagebutton(<name>, i)` — lowercase: `init perf prog data dirto
+  f-pln radnav fuel-pred atc mcdu airport`. **SEC_FPLN has no handler
+  in this aircraft** — excluded from the catalog like EXPED for the
+  FCU.
+- Unit index `i` is 0-based: 0 = left/MCDU1, 1 = right/MCDU2.
+
+Operational semantics (source + Bob's eyes + live):
+
+- **MENU page**: `mcdu.button` and `mcdu.pagebutton` are no-ops there;
+  LSKs work. The menu-to-FMGC activation (LSK1L) is **asynchronous** —
+  `settimer(..., 2)` sim-seconds — and pends while paused ("WAIT FOR
+  SYSTEM RESPONSE" on the pad). Keystrokes and rendering otherwise work
+  while paused (the scratchpad render is a synchronous
+  `updateScratchpadCall`, and Bob verified the MCDU operational
+  while paused).
+- **CLR semantics**: `clear()` dismisses a Type I/II message or
+  backspaces one character; `empty()` clears all; CLR on an empty pad
+  displays "CLR" (the next press clears it). The tool's `CLR` maps to
+  the short press, `CLR_ALL` to `"LONGCLR"`.
+- **The scratchpad caps at 22 characters** — `addChar` silently drops
+  beyond; the tool errors instead of letting characters vanish.
+- The tool expands non-canonical strings character-by-character
+  (case-insensitive; `-`/`+` → PLUS_MINUS; space → SP), hard-errors on
+  unsupported characters, and guards near-miss key names
+  (`LSK7L`-style typos) so they are never typed literally. Delays are
+  Python-side (Nasal has no sleep): one `/run.cgi` per key plus
+  `asyncio.sleep`. The response is the settled `get_mcdu_text` screen
+  plus a `"pressed"` echo. Live-verified end-to-end on a fresh sim:
+  menu activation, INIT navigation, city-pair/cost-index/cruise-FL
+  transfers (the FMGC computed FL340/-53°), CLR/CLR_ALL/OVFY, and the
+  14x24 text block.
 
 ### 6.9 Flaps
 
@@ -912,6 +957,8 @@ Verified live 2026-12-15 (sim paused, in flight to KRDU) plus
 | `set_parking_brake` | `(on)` | Write + verify; ON refused while airborne (PM challenge). |
 | `set_efis_nd` | `(side="right", mode, range_nm, overlays, navaid1, navaid2)` | One side's EFIS panel at a time (efis[0]/[1]). The FO side is the PM's **own display, at PM discretion**; the Captain's side is the PF's display, request-only (§7.2 rule 7). Native mode strings with Airbus names in the docstring; range 10-320; overlays keyed by panel label (case/dot-tolerant), omitted keys untouched; navaid selectors OFF/VOR/ADF (-1/0/1). Whole request validated before any write; every value readback-verified. Direct property writes — take effect immediately even paused (§6.14). |
 | `get_nd_image` | `(side="right")` | Captures the ND (canvasindex 9/10) as a PNG and returns two MCP blocks: ImageContent for vision-capable clients, TextContent with the panel settings and route telemetry for everyone. Works while paused. |
+| `get_mcdu_text` | `(side="right")` | Walks the MCDU canvas (pure property reads, no Nasal object access) and returns the screen in the agreed dual JSON: LSK-mapped rows with colors (mapped via the live `/MCDUC/colors` palette), FCOM glyph semantics, `@`→Δ overfly, TMPY state, and the 14×24 text block. Generic entry-box synthesis (any group with rect* children); honest nulls (`flight_number`/`page`). Works while paused. |
+| `press_mcdu_keys` | `(keys, side="right", inter_key_ms=100, settle_ms=500)` | Presses keys via the aircraft's four Nasal handlers (routing per key class, §6.8), expanding non-canonical strings character-by-character. Strict validation before any press: near-miss key-name guard, unsupported-character errors, 22-char scratchpad cap, MENU-page guard (LSK1L first), sequence caps. Delays Python-side. Returns the settled screen plus a `pressed` echo. The FO's MCDU is the PM's unit; navigation is PM responsibility, content stays PF-commanded. |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
@@ -960,16 +1007,21 @@ preconditions, side effects, and failure modes.
   `_flap_snapshot`, `_flap_selection_matches`, `_gear_snapshot`,
   `_situation_snapshot`, `_route_snapshot`, `_efis_paths`,
   `_efis_side_snapshot`, `_efis_snapshot`, `_efis_overlay_label`,
-  `_baro_readback`, `_sim_paused`, `_ap_state_tuple`,
-  `_check_range`, `_as_float`.
+  `_mcdu_palette`, `_mcdu_parse_color`, `_mcdu_name_color`,
+  `_mcdu_slot`, `_mcdu_glyph_semantics`, `_mcdu_children_color`,
+  `_mcdu_box_pieces`, `_mcdu_assemble`, `_mcdu_read`,
+  `_mcdu_expand_keys`, `_mcdu_key_call`, `_baro_readback`,
+  `_sim_paused`, `_ap_state_tuple`, `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
   `set_transponder`, `set_flaps`, `set_gear`, `press_fcu_button`,
   `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_vertical_mode`,
   `set_baro`, `set_course`, `set_autobrake`, `set_parking_brake`,
-  `set_speedbrake`, `set_efis_nd`, `get_nd_image`.
+  `set_speedbrake`, `set_efis_nd`, `get_nd_image`, `get_mcdu_text`,
+  `press_mcdu_keys`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation, pause
-  semantics, and a /screenshot endpoint) and `tests/test_fg_pm.py`
-  (91 tests, plain asyncio runner — see §9.1 for the policy).
+  semantics, a /screenshot endpoint, and record-only MCDU key
+  handlers) and `tests/test_fg_pm.py`
+  (106 tests, plain asyncio runner — see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -1213,7 +1265,7 @@ after every change:
   recording the last index requested). Mock precondition knobs
   (`/mock/wp-valid`, `/mock/crz-set`, `/mock/cost-index-set`,
   `/mock/fbw-ok`) let tests exercise failure paths.
-- `tests/test_fg_pm.py` — 91 tests over all 20 tools: happy paths, every
+- `tests/test_fg_pm.py` — 106 tests over all 22 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   the EFIS panel round-trips (including the not-half-applied guarantee
@@ -1768,6 +1820,35 @@ Ordered by value and risk:
   §10 and the incident is the reason the tool reads
   `readback/{left|right}`. Live verification pending the sim
   restart.
+- **2026-12-16** — Live verification of `get_mcdu_text` completed
+  after the restart: MCDU MENU, STATUS, INIT (empty and filled), and
+  F-PLN TMPY pages all reconstructed exactly; LAT REV — a page never
+  seen during the research — rendered correctly first-try,
+  validating the page-agnostic design. Fixes found live: the text
+  block's right column now right-justifies per the canvas
+  `alignment=right-baseline` semantics (Bob caught the truncation:
+  "SOFTWARE" losing its E), and the title centers in the space the
+  flight number reserves (the FROM TMPY / BB1123 collision). The
+  entry-box synthesis generalized to any group with rect* children
+  (INITA_CoRoute/FltNbr/FromTo found live), interleaving text and
+  boxes by canvas x (the FROM/TO slash between its box clusters).
+  Suite grew to 98/98.
+- **2026-12-17** — `press_mcdu_keys` built and live-verified
+  end-to-end on a fresh sim: menu activation (async 2 sim-seconds,
+  pends while paused — the one exception to Bob's "operational while
+  paused" observation), INIT navigation, city-pair/cost-index/
+  cruise-FL transfers with FMGC computation (FL340/-53°), CLR
+  backspace / CLR_ALL / OVFY with the Δ translation, and the
+  MENU-page guard (which refused the developer's own bad sequences
+  twice during the test). Routing across the aircraft's four Nasal
+  handlers; strict expansion with near-miss/character/cap guards;
+  Python-side pacing; `pressed` echo; settled-screen return. CLR
+  semantics corrected per Bob's eyes + source (`clear()` =
+  backspace/dismiss, `empty()` = all; `CLR_ALL` maps to LONGCLR).
+  SEC_FPLN excluded (no handler in the aircraft). Mock records key
+  sequences without emulating the MCDU. Suite 106/106. The PM
+  instruction set gains the navigation-autonomy norm ("reaching the
+  right page is your responsibility").
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

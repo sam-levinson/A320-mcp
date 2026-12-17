@@ -5,8 +5,8 @@ This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
 over MCP: reading the aircraft state, setting FCU targets, tuning radios,
 setting the transponder, selecting flaps and gear, working the FCU buttons,
 engaging the autopilot, and setting baro references, radio courses, the
-autobrake, the EFIS/ND panel, capturing the ND screen, and reading the
-MCDU screen as text — all on the pilot flying's command. The human remains pilot
+autobrake, the EFIS/ND panel, capturing the ND screen, and reading and
+working the MCDU — all on the pilot flying's command. The human remains pilot
 flying; there are no tools here for the stick, thrust levers, rudder, or
 brakes.
 
@@ -264,6 +264,20 @@ get_mcdu_text reads either MCDU screen as structured text: LSK rows with
 labels, values, colors (cyan modifiable, amber mandatory, green active,
 yellow revision pending), and prompt semantics. Use it to read or verify
 MCDU pages without images.
+
+press_mcdu_keys enters data and works the pages on your MCDU (the FO's
+unit, side "right", is yours). Reaching the right page is your
+responsibility — the PF commands actions ("Set V speeds 138, 140, 145"),
+not keystrokes; from the MCDU MENU page press LSK1L to select FMGC first
+(page keys and typing are inactive there; the selection takes about two
+seconds of sim time and pends while paused, showing WAIT FOR SYSTEM
+RESPONSE). Enter one transaction at a time and verify the returned
+screen. CLR backspaces one character or clears a message; CLR_ALL
+empties the scratchpad ("NOT ALLOWED" or "FORMAT ERROR" → CLR_ALL, then
+retry). OVFY must be typed first. Route revisions create a temporary
+flight plan shown in yellow: read it back to the PF and await explicit
+confirmation before pressing INSERT* (LSK6R) or ←ERASE (LSK6L). Call out
+completed entries: "Cost Index 20 set", "V-speeds 138, 140, 145 set".
 
 Be concise and use standard Airbus phraseology: "Speed 250 selected", "Heading
 280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on. For flaps
@@ -2632,6 +2646,11 @@ async def get_mcdu_text(side: Literal["left", "right"] = "right") -> dict[str, A
     """
     if side not in MCDU_SIDE_CANVAS:
         raise ToolError('side must be "left" or "right"')
+    return await _mcdu_read(side)
+
+
+async def _mcdu_read(side: str) -> dict[str, Any]:
+    """Walk one MCDU canvas and assemble the screen (shared read core)."""
     canvas = MCDU_SIDE_CANVAS[side]
     script = MCDU_WALK_SCRIPT.replace("{side}", side).replace(
         "{canvas}", canvas
@@ -2669,6 +2688,234 @@ async def get_mcdu_text(side: Literal["left", "right"] = "right") -> dict[str, A
         )
     palette = await _mcdu_palette()
     return _mcdu_assemble(elements, palette)
+
+
+# --- press_mcdu_keys: key catalog, expansion, routing -----------------
+#
+# The aircraft splits key handling across FOUR Nasal entry points in the
+# <mcdu> module (verified in Nasal/MCDU/MCDU.nas, 2026-12-17):
+#   mcdu.button(btn, i)       scratchpad chars: "A".."Z", "0".."9",
+#                             "DOT", "SLASH", "SP", "PLUSMINUS", "OVFY",
+#                             "CLR" (backspace/dismiss), "LONGCLR" (empty).
+#                             ANY OTHER STRING SENT HERE IS TYPED
+#                             LITERALLY -- the tool must route exactly.
+#   mcdu.lskbutton("1".."6", i) / mcdu.rskbutton("1".."6", i)
+#   mcdu.arrowbutton("left"/"right"/"up"/"down", i)
+#   mcdu.pagebutton(<name>, i)  lowercase names below.
+# mcdu.button and mcdu.pagebutton are silent no-ops while the page is
+# "MCDU" (the menu); LSKs still work there (LSK1L selects FMGC).
+# Unit index i is 0-based: 0 = left/MCDU1, 1 = right/MCDU2.
+
+_MCDU_SIDE_UNIT = {"left": 0, "right": 1}
+
+_MCDU_PAGE_KEYS = {
+    "DIR": "dirto",
+    "PROG": "prog",
+    "PERF": "perf",
+    "INIT": "init",
+    "DATA": "data",
+    "F-PLN": "f-pln",
+    "RAD_NAV": "radnav",
+    "FUEL_PRED": "fuel-pred",
+    "ATC_COMM": "atc",
+    "MCDU_MENU": "mcdu",
+    "AIRPORT": "airport",
+    # SEC_FPLN deliberately absent: the aircraft implements no handler
+    # for it (verified in source) -- excluded like EXPED for the FCU.
+}
+
+_MCDU_ARROW_KEYS = {
+    "PREV_PAGE": "left",
+    "NEXT_PAGE": "right",
+    "UP": "up",
+    "DOWN": "down",
+}
+
+# Scratchpad key names that differ from the tool's canonical spelling.
+_MCDU_BUTTON_KEYS = {
+    ".": "DOT",
+    "/": "SLASH",
+    "PLUS_MINUS": "PLUSMINUS",
+    "CLR_ALL": "LONGCLR",
+}
+
+_MCDU_LSK_RE = re.compile(r"LSK([1-6])([LR])")
+
+_MCDU_KEYS = set()
+for _n in range(1, 7):
+    _MCDU_KEYS.add(f"LSK{_n}L")
+    _MCDU_KEYS.add(f"LSK{_n}R")
+_MCDU_KEYS.update(_MCDU_PAGE_KEYS)
+_MCDU_KEYS.update(_MCDU_ARROW_KEYS)
+_MCDU_KEYS.update("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_MCDU_KEYS.update([".", "/", "PLUS_MINUS", "SP", "OVFY", "CLR", "CLR_ALL"])
+
+# Items matching these patterns but not in the catalog are key-name
+# typos, not scratchpad text: error instead of typing them literally.
+_MCDU_NEAR_MISS = [
+    re.compile(r"LSK\d[A-Z]"),
+    re.compile(r"^(PREV|NEXT)_"),
+    re.compile(r"^CLR"),
+    re.compile(r"_(PAGE|MINUS)$"),
+]
+
+_MCDU_SCRATCHPAD_MAX = 22  # addChar silently drops beyond this (source)
+_MCDU_MAX_ITEMS = 64
+_MCDU_MAX_PRESSES = 200
+
+
+def _mcdu_char_key(ch: str, item_idx: int, pos: int) -> str:
+    """One scratchpad character -> canonical key name."""
+    if ch.isascii() and ch.isalpha():
+        return ch.upper()
+    if ch.isdigit() and ch.isascii():
+        return ch
+    if ch == ".":
+        return "."
+    if ch == "/":
+        return "/"
+    if ch == " ":
+        return "SP"
+    if ch in ("-", "+"):
+        return "PLUS_MINUS"
+    raise ToolError(
+        f"keys[{item_idx}] contains {ch!r} at position {pos}, which the "
+        "MCDU keyboard has no key for (letters, digits, '.', '/', "
+        "space, and '-' or '+' only)"
+    )
+
+
+def _mcdu_expand_keys(keys: list[str]) -> list[str]:
+    """Expand the keys list to canonical key names, validating strictly.
+
+    Canonical names press their key; anything else is typed
+    character-by-character. All validation happens before any press.
+    """
+    expanded: list[str] = []
+    for item_idx, item in enumerate(keys):
+        if not isinstance(item, str) or item == "":
+            raise ToolError(
+                f"keys[{item_idx}] is empty; provide a key name or text"
+            )
+        if item in _MCDU_KEYS:
+            expanded.append(item)
+            continue
+        for pattern in _MCDU_NEAR_MISS:
+            if pattern.search(item):
+                raise ToolError(
+                    f"keys[{item_idx}] {item!r} looks like a key name "
+                    "but is not in the catalog; fix the name, or split "
+                    'it (e.g. ["PE", "RF"]) to type it as scratchpad text'
+                )
+        if len(item) > _MCDU_SCRATCHPAD_MAX:
+            raise ToolError(
+                f"keys[{item_idx}] is {len(item)} characters; the MCDU "
+                f"scratchpad holds at most {_MCDU_SCRATCHPAD_MAX}"
+            )
+        for pos, ch in enumerate(item):
+            expanded.append(_mcdu_char_key(ch, item_idx, pos))
+    if len(expanded) > _MCDU_MAX_PRESSES:
+        raise ToolError(
+            f"the sequence expands to {len(expanded)} keypresses; the "
+            f"maximum is {_MCDU_MAX_PRESSES}. Split into transactions."
+        )
+    return expanded
+
+
+def _mcdu_key_call(key: str, unit: int) -> str:
+    """Canonical key name -> the Nasal call that presses it."""
+    m = _MCDU_LSK_RE.fullmatch(key)
+    if m:
+        handler = "lskbutton" if m.group(2) == "L" else "rskbutton"
+        return f'mcdu.{handler}("{m.group(1)}", {unit});'
+    if key in _MCDU_ARROW_KEYS:
+        return f'mcdu.arrowbutton("{_MCDU_ARROW_KEYS[key]}", {unit});'
+    if key in _MCDU_PAGE_KEYS:
+        return f'mcdu.pagebutton("{_MCDU_PAGE_KEYS[key]}", {unit});'
+    sim_name = _MCDU_BUTTON_KEYS.get(key, key)
+    return f'mcdu.button("{sim_name}", {unit});'
+
+
+@mcp.tool
+async def press_mcdu_keys(
+    keys: list[str],
+    side: Literal["left", "right"] = "right",
+    inter_key_ms: int = 100,
+    settle_ms: int = 500,
+) -> dict[str, Any]:
+    """Press keys on the MCDU and return the settled screen (PM action).
+
+    Args:
+        keys: Ordered sequence of keys. Canonical key names press their
+            key; any other string is typed character-by-character into
+            the scratchpad. Keys: LSK1L..LSK6R; page keys DIR, PROG,
+            PERF, INIT, DATA, F-PLN, RAD_NAV, FUEL_PRED, ATC_COMM,
+            MCDU_MENU, AIRPORT; slew keys PREV_PAGE, NEXT_PAGE, UP,
+            DOWN; characters A-Z and 0-9, '.', '/', PLUS_MINUS, SP,
+            OVFY, CLR (backspace / dismiss message), CLR_ALL (empty
+            the scratchpad). Case-insensitive for text. One logical
+            transaction per call: type, transfer with the LSK, verify
+            the returned screen.
+        side: "left" (Captain, MCDU1) or "right" (FO, MCDU2). The FO's
+            MCDU is the PM's own unit.
+        inter_key_ms: Delay between keypresses (0-2000, default 100).
+        settle_ms: Delay after the last press before reading the
+            display (0-2000, default 500).
+
+    Returns the updated screen in the get_mcdu_text format plus a
+    "pressed" echo of the expanded key sequence. Works while the sim
+    is paused (the MCDU renders synchronously per keystroke). Notes:
+    page keys and typing are inactive on the MCDU MENU page -- press
+    LSK1L first to select FMGC (the tool refuses a sequence that
+    would no-op there); the menu-to-system activation takes about
+    two seconds of sim time and pends while paused (the pad shows
+    WAIT FOR SYSTEM RESPONSE); OVFY only works on an empty
+    scratchpad; the scratchpad holds at most 22 characters.
+    """
+    if side not in _MCDU_SIDE_UNIT:
+        raise ToolError('side must be "left" or "right"')
+    if not keys:
+        raise ToolError("provide at least one key")
+    if len(keys) > _MCDU_MAX_ITEMS:
+        raise ToolError(
+            f"keys has {len(keys)} items; the maximum is "
+            f"{_MCDU_MAX_ITEMS}"
+        )
+    inter_key_ms = max(0, min(2000, int(inter_key_ms)))
+    settle_ms = max(0, min(2000, int(settle_ms)))
+
+    expanded = _mcdu_expand_keys(keys)
+    unit = _MCDU_SIDE_UNIT[side]
+
+    # MENU-page guard: only LSKs act there; refuse a sequence that
+    # would silently no-op (verified in source 2026-12-17).
+    page = await FG.value(f"/MCDU[{unit}]/page")
+    if page == "MCDU" and not expanded[0].startswith("LSK"):
+        raise ToolError(
+            "the MCDU is on the MENU page, where page keys, slew keys, "
+            "and typing are inactive. Press LSK1L first to select FMGC "
+            "(or another system), then navigate."
+        )
+
+    pressed: list[str] = []
+    for idx, key in enumerate(expanded):
+        if idx > 0 and inter_key_ms > 0:
+            await asyncio.sleep(inter_key_ms / 1000.0)
+        try:
+            await FG.nasal(_mcdu_key_call(key, unit))
+        except ToolError as exc:
+            raise ToolError(
+                f"press {idx + 1} of {len(expanded)} ({key}) failed: {exc}"
+            ) from exc
+        pressed.append(key)
+
+    if settle_ms > 0:
+        await asyncio.sleep(settle_ms / 1000.0)
+
+    result = await _mcdu_read(side)
+    result["pressed"] = pressed
+    return result
+
 
 
 

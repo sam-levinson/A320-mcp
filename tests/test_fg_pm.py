@@ -1200,6 +1200,149 @@ async def test_get_mcdu_text_errors(mock):
 
 
 # ---------------------------------------------------------------------------
+# press_mcdu_keys
+# ---------------------------------------------------------------------------
+
+
+async def test_press_mcdu_keys_expansion_and_routing(mock):
+    r = await fg_pm.press_mcdu_keys(
+        keys=["INIT", "KPHL/KRDU", "LSK1R", "138", "LSK1L"],
+        side="left",
+        inter_key_ms=0,
+        settle_ms=0,
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("pagebutton", "init", 0),
+        ("button", "K", 0), ("button", "P", 0), ("button", "H", 0),
+        ("button", "L", 0), ("button", "SLASH", 0), ("button", "K", 0),
+        ("button", "R", 0), ("button", "D", 0), ("button", "U", 0),
+        ("rskbutton", "1", 0),
+        ("button", "1", 0), ("button", "3", 0), ("button", "8", 0),
+        ("lskbutton", "1", 0),
+    ]
+    # Canonical names echoed; text expanded character by character
+    assert r["pressed"] == [
+        "INIT", "K", "P", "H", "L", "/", "K", "R", "D", "U",
+        "LSK1R", "1", "3", "8", "LSK1L",
+    ]
+    # The settled screen comes back in the get_mcdu_text format
+    assert r["title"] == "INIT"
+    assert r["lines"][0]["left"]["label"] == "CO RTE"
+
+
+async def test_press_mcdu_keys_special_characters(mock):
+    r = await fg_pm.press_mcdu_keys(
+        keys=["fl340/-49"], side="left", inter_key_ms=0, settle_ms=0
+    )
+    # Lowercase upper-cased; '-' becomes PLUSMINUS; '/' becomes SLASH
+    assert [arg for _, arg, _ in mock.mcdu_keys_pressed] == [
+        "F", "L", "3", "4", "0", "SLASH", "PLUSMINUS", "4", "9",
+    ]
+    assert r["pressed"] == [
+        "F", "L", "3", "4", "0", "/", "PLUS_MINUS", "4", "9",
+    ]
+
+
+async def test_press_mcdu_keys_clr_and_ovfy(mock):
+    await fg_pm.press_mcdu_keys(
+        keys=["OVFY", "CLR", "CLR_ALL", "SP"],
+        side="left",
+        inter_key_ms=0,
+        settle_ms=0,
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("button", "OVFY", 0),
+        ("button", "CLR", 0),
+        ("button", "LONGCLR", 0),
+        ("button", "SP", 0),
+    ]
+
+
+async def test_press_mcdu_keys_slew_and_right_side(mock):
+    await fg_pm.press_mcdu_keys(
+        keys=["PREV_PAGE", "NEXT_PAGE", "UP", "DOWN", "F-PLN"],
+        side="right",
+        inter_key_ms=0,
+        settle_ms=0,
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("arrowbutton", "left", 1),
+        ("arrowbutton", "right", 1),
+        ("arrowbutton", "up", 1),
+        ("arrowbutton", "down", 1),
+        ("pagebutton", "f-pln", 1),
+    ]
+
+
+async def test_press_mcdu_keys_menu_page_guard(mock):
+    mock.set_prop("/MCDU[1]/page", "MCDU")
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["INIT"], side="right"),
+        "MENU page",
+    )
+    assert mock.mcdu_keys_pressed == []  # nothing pressed on refusal
+    # LSK-first sequences proceed (LSK1L selects a system off the menu)
+    r = await fg_pm.press_mcdu_keys(
+        keys=["LSK1L", "INIT"], side="right", inter_key_ms=0, settle_ms=0
+    )
+    assert ("lskbutton", "1", 1) in mock.mcdu_keys_pressed
+    assert r["title"] == "MCDU MENU"  # seeded right-unit fixture
+    assert r["pressed"][0] == "LSK1L"
+
+
+async def test_press_mcdu_keys_guards(mock):
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=[]), "at least one key"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["LSK7L"]), "looks like a key name"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["CLR_ALL2"]), "looks like a key name"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["PREV_PAGES"]), "looks like a key name"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["138°"]), "no key for"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["X" * 23], side="left"), "scratchpad"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["A"] * 65, side="left"), "maximum is 64"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["INIT"], side="center"),
+        'side must be "left" or "right"',
+    )
+    # Validation errors press nothing
+    assert mock.mcdu_keys_pressed == []
+
+
+async def test_press_mcdu_keys_sequence_cap(mock):
+    # Ten legal 22-char items expand past the 200-press sequence cap
+    long_items = ["ABCDEFGHIJKLMNOPQRSTUV"] * 10
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=long_items, side="left"),
+        "200",
+    )
+    assert mock.mcdu_keys_pressed == []
+
+
+async def test_press_mcdu_keys_split_string_workaround(mock):
+    # Typing literal text that collides with a canonical key name:
+    # split it so each part is text, not a key
+    await fg_pm.press_mcdu_keys(
+        keys=["PE", "RF"], side="left", inter_key_ms=0, settle_ms=0
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("button", "P", 0), ("button", "E", 0),
+        ("button", "R", 0), ("button", "F", 0),
+    ]
+
+
+# ---------------------------------------------------------------------------
 # set_vertical_mode (ALT knob open/managed)
 # ---------------------------------------------------------------------------
 
@@ -1383,6 +1526,14 @@ TESTS = [
     test_get_mcdu_text_tmpy_and_overfly,
     test_get_mcdu_text_entry_box_composition,
     test_get_mcdu_text_errors,
+    test_press_mcdu_keys_expansion_and_routing,
+    test_press_mcdu_keys_special_characters,
+    test_press_mcdu_keys_clr_and_ovfy,
+    test_press_mcdu_keys_slew_and_right_side,
+    test_press_mcdu_keys_menu_page_guard,
+    test_press_mcdu_keys_guards,
+    test_press_mcdu_keys_sequence_cap,
+    test_press_mcdu_keys_split_string_workaround,
     test_set_vertical_mode_open_descent,
     test_set_vertical_mode_open_climb,
     test_set_vertical_mode_managed_descent,
