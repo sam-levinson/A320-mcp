@@ -1017,6 +1017,125 @@ async def test_get_ecam_image_warning_anchors(mock):
     assert telemetry["ecam"]["fuel_total_lbs"] == 8000  # center tank missing
 
 
+# ---------------------------------------------------------------------------
+# wait_for_state
+# ---------------------------------------------------------------------------
+
+
+async def test_wait_for_state_met_immediately(mock):
+    r = await fg_pm.wait_for_state(
+        conditions=[
+            "/instrumentation/airspeed-indicator/indicated-speed-kt >= 0"
+        ],
+        timeout_s=5,
+    )
+    assert r["met"] is True
+    assert r["elapsed_s"] < 2
+    assert r["paused"] is False
+    assert r["match"] == "all"
+    c = r["conditions"][0]
+    assert c["met"] is True
+    assert c["actual"] == 0.0
+    assert c["value"] == 0.0
+
+
+async def test_wait_for_state_met_after_delay(mock):
+    mock.set_prop("/engines/engine[1]/n1", 5.0)
+
+    async def spool_up():
+        await asyncio.sleep(0.3)
+        mock.set_prop("/engines/engine[1]/n1", 25.0)
+
+    task = asyncio.create_task(spool_up())
+    r = await fg_pm.wait_for_state(
+        conditions=["/engines/engine[1]/n1 >= 19"],
+        timeout_s=10,
+    )
+    await task
+    assert r["met"] is True
+    assert r["elapsed_s"] >= 0.25  # at least one poll cycle
+    assert r["conditions"][0]["actual"] == 25.0
+
+
+async def test_wait_for_state_timeout(mock):
+    r = await fg_pm.wait_for_state(
+        conditions=[
+            "/instrumentation/airspeed-indicator/indicated-speed-kt > 10000"
+        ],
+        timeout_s=1,
+    )
+    assert r["met"] is False
+    assert r["elapsed_s"] >= 1.0
+    assert r["conditions"][0]["met"] is False
+    assert r["conditions"][0]["actual"] == 0.0
+
+
+async def test_wait_for_state_match_any_and_all(mock):
+    mock.set_prop("/engines/engine[0]/n1", 5.0)
+    mock.set_prop("/engines/engine[1]/n2", 70.0)
+    conditions = [
+        "/engines/engine[0]/n1 >= 19",  # unmet
+        "/engines/engine[1]/n2 > 50",  # met
+    ]
+    r_any = await fg_pm.wait_for_state(
+        conditions=conditions, match="any", timeout_s=1
+    )
+    assert r_any["met"] is True
+    r_all = await fg_pm.wait_for_state(
+        conditions=conditions, match="all", timeout_s=1
+    )
+    assert r_all["met"] is False
+
+
+async def test_wait_for_state_bool_conditions(mock):
+    r = await fg_pm.wait_for_state(
+        conditions=["/gear/gear[0]/wow == true"], timeout_s=2
+    )
+    assert r["met"] is True
+    r = await fg_pm.wait_for_state(
+        conditions=["/gear/gear[0]/wow == false"], timeout_s=1
+    )
+    assert r["met"] is False
+
+
+async def test_wait_for_state_paused_flag(mock):
+    mock.set_prop("/sim/freeze/master", True)
+    r = await fg_pm.wait_for_state(
+        conditions=["/gear/gear[0]/wow == true"], timeout_s=1
+    )
+    assert r["paused"] is True
+    assert r["met"] is True
+
+
+async def test_wait_for_state_errors(mock):
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=[]), "at least one condition"
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=["nonsense"]), "does not parse"
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=["/no/such/property >= 1"]),
+        "property not found",
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=["/it-autoflight/text/lat == 1"]),
+        "not numeric or boolean",
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(
+            conditions=["/gear/gear[0]/wow == true"] * 9
+        ),
+        "at most 8",
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(
+            conditions=["/gear/gear[0]/wow == true"], match="majority"
+        ),
+        'match must be "all" or "any"',
+    )
+
+
 async def test_route_telemetry_tolerates_missing_route(mock):
     for p in (
         "/autopilot/route-manager/wp[0]/id",
@@ -1596,6 +1715,13 @@ TESTS = [
     test_get_ecam_image_lower,
     test_get_pfd_ecam_image_errors,
     test_get_ecam_image_warning_anchors,
+    test_wait_for_state_met_immediately,
+    test_wait_for_state_met_after_delay,
+    test_wait_for_state_timeout,
+    test_wait_for_state_match_any_and_all,
+    test_wait_for_state_bool_conditions,
+    test_wait_for_state_paused_flag,
+    test_wait_for_state_errors,
     test_route_telemetry_tolerates_missing_route,
     test_get_mcdu_text_init_page,
     test_get_mcdu_text_menu_page_right_side,

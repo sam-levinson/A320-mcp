@@ -973,6 +973,7 @@ Nasal memory, default page `door`) — the screenshot shows it.
 | `press_mcdu_keys` | `(keys, side="right", inter_key_ms=100, settle_ms=500)` | Presses keys via the aircraft's four Nasal handlers (routing per key class, §6.8), expanding non-canonical strings character-by-character. Strict validation before any press: near-miss key-name guard, unsupported-character errors, 22-char scratchpad cap, MENU-page guard (LSK1L first), sequence caps. Delays Python-side. Returns the settled screen plus a `pressed` echo. The FO's MCDU is the PM's unit; navigation is PM responsibility, content stays PF-commanded. |
 | `get_pfd_image` | `(side="right")` | Captures the PFD (canvasindex 11/12) as an image plus text anchors: the six-pack (IAS, Mach, ALT, V/S, magnetic heading), the FMA modes, engaged APs, and the baro reference with its display unit. |
 | `get_ecam_image` | `(display="upper")` | Captures the ECAM (canvasindex 13 upper E/WD, 5 lower SD) as an image plus text anchors: master warning/caution states and the fuel total. The SD's selected page has no property — the image shows it. |
+| `wait_for_state` | `(conditions, match="all", timeout_s=60)` | **Blocks server-side** until property conditions (`<path> <op> <value>`, numeric/bool, up to 8) are met or the wall-clock timeout (0-300 s) expires; polls every 250 ms; returns `{met, elapsed_s, paused, conditions}` with actuals. Validated before waiting (parse errors, missing/non-numeric properties fail fast). The monitoring answer for turn-based agents: one model call before, one after — the PM announces async milestones (engine spool, gear transit, level-off) without a new prompt, **one command, one turn** (§10: no chaining, no uncommanded inputs). Property catalog in the docstring (engines `/engines/engine[N]/`, gear, warnings, flight, AP). |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
@@ -1031,11 +1032,12 @@ preconditions, side effects, and failure modes.
   `set_autopilot`, `set_vertical_speed`, `set_fpa`, `set_vertical_mode`,
   `set_baro`, `set_course`, `set_autobrake`, `set_parking_brake`,
   `set_speedbrake`, `set_efis_nd`, `get_nd_image`, `get_mcdu_text`,
-  `press_mcdu_keys`, `get_pfd_image`, `get_ecam_image`.
+  `press_mcdu_keys`, `get_pfd_image`, `get_ecam_image`,
+  `wait_for_state`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation, pause
   semantics, a /screenshot endpoint, and record-only MCDU key
   handlers) and `tests/test_fg_pm.py`
-  (112 tests, plain asyncio runner — see §9.1 for the policy).
+  (119 tests, plain asyncio runner — see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -1284,7 +1286,7 @@ after every change:
   recording the last index requested). Mock precondition knobs
   (`/mock/wp-valid`, `/mock/crz-set`, `/mock/cost-index-set`,
   `/mock/fbw-ok`) let tests exercise failure paths.
-- `tests/test_fg_pm.py` — 112 tests over all 24 tools: happy paths, every
+- `tests/test_fg_pm.py` — 119 tests over all 25 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   the EFIS panel round-trips (including the not-half-applied guarantee
@@ -1360,6 +1362,41 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   client default is a patient 10 s per request (`FG_TIMEOUT` /
   `--timeout`); verified live 2026-12-10 after the 2 s default failed
   repeatedly while a 1.5 s patient curl succeeded.
+- **Never write instructions that license open-ended chaining.** During
+  flash's live emergency-approach test (2026-12-18), the PM interpreted
+  the instruction "chain the next monitoring call" as permission to
+  loop indefinitely inside its turn — waiting on milestones, pulling
+  screenshots, and making uncommanded inputs, never yielding back to
+  the conversation. The PM's own diagnosis: "severe channelized task
+  saturation, stopped communicating, and flew the airplane out from
+  under the Captain." Turn-extending tools (wait_for_state, image
+  captures) are safe only under one-command-one-turn discipline: the
+  PM acknowledges the PF's command, executes/watches the single
+  immediate outcome, makes the callout, and stops — every next action
+  belongs to a new PF command. The doctrine (in the server
+  instructions, §7.2-adjacent): monitoring never authorizes inputs;
+  no multi-leg maneuvers in one turn; if making many tool calls
+  without speaking, stop and speak; the discipline holds especially
+  in emergencies. The word "chain" was removed from the instructions,
+  the wait_for_state docstring, and the tool's error messages alike —
+  trigger language re-seeds the behavior wherever the model reads it.
+- **Indexed property conventions: arrays are 0-indexed; engine[2] is
+  the APU.** Verified live 2026-12-18 during flash's engine-start
+  test: `/engines/engine[0]` = Engine 1, `/engines/engine[1]` =
+  Engine 2, and `/engines/engine[2]` is **the APU** (its n1 is APU
+  RPM — `a320-apu.xml`, `a320-electrical.xml`, and
+  `a320-pneumatic.xml` all read it; pneumatic availability is
+  n1 >= 95). Gear is 0-indexed too: unit[0] = nose, unit[1] = left,
+  unit[2] = right. The trap: an LLM naturally translates "Engine 1"
+  to `engine[1]` (which is Engine 2) or "Engine 2" to `engine[2]`
+  (which is the APU) — and because the APU node is LIVE with real
+  values, a wrong-index `wait_for_state` condition does not error;
+  it silently monitors the wrong machine and can be instantly true
+  (the APU at 99.9% N1 while Engine 2 is off). The `wait_for_state`
+  docstring catalog now states the mappings explicitly, and the APU
+  is documented as a legitimate monitoring target. Airbus-numbered
+  names in paths are spelled out (`/systems/fadec/control-1/detent`
+  is Engine 1's) — only bracketed arrays carry the 0-index.
 - **Never use bare numeric leaf names in property paths.** FG gives
   numeric path segments INDEX semantics: `getNode("/pm/mcdu/readback/1", 1)`
   does not create a node named "1" — it creates/addresses an indexed
@@ -1878,6 +1915,58 @@ Ordered by value and risk:
   PFD.nas reads the unindexed altimeter node); the ECAM's
   warning/fuel anchors (the SD page has no readable property —
   Emesary-driven, the image shows it). Suite 112/112, 24 tools.
+- **2026-12-18** — `wait_for_state` built (Bob's design, from flash's
+  live-testing feedback): the blocking-monitoring answer for
+  turn-based agents. When the PF announces an action with an async
+  outcome, the PM calls it with milestone conditions and the turn
+  stays alive through the blocking call — one model invocation before,
+  one after, no new prompt needed. Strict `<path> <op> <value>`
+  grammar (numeric/bool, no eval), upfront validation (missing or
+  non-numeric properties fail fast), 250 ms server-side polling,
+  wall-clock timeout 0-300 s, paused flag in the response. Engine
+  property catalog verified live (`/engines/engine[N]/`: n1, n2,
+  egt-degf, epr, oil-pressure-psi, fuel-flow_pph, running, cranking,
+  state 3 = running). Live-proven three ways: met-immediately,
+  honest timeout, and a genuine blocking catch of the fuel tank
+  crossing its threshold mid-burn (0.87 s). Suite 119/119, 25 tools.
+  `get_changes(since)` stays on the roadmap demoted to catch-up
+  reads; event push deferred (config burden per event).
+- **2026-12-18** — Indexing pitfall found during flash's live
+  engine-start test: `/engines/engine[2]` is the APU, not a phantom
+  (source-verified: the apu/electrical/pneumatic systems read its
+  n1). Arrays are 0-indexed throughout (engine[0] = Eng 1,
+  engine[1] = Eng 2; gear unit[0] = nose), so a 1-indexed guess
+  silently monitors the wrong machine — and can be instantly true
+  with the APU running. The `wait_for_state` docstring catalog now
+  states the mappings explicitly and documents the APU as a
+  monitoring target; §10 records the pitfall. Suite unchanged at
+  119/119 (documentation fix).
+- **2026-12-18** — CRM incident during flash's live emergency-approach
+  test: the "chain the next monitoring call" instruction induced
+  agentic loop capture — the PM looped waits/screenshots/uncommanded
+  inputs inside one turn and stopped communicating ("flew the
+  airplane out from under the Captain", per its own diagnosis).
+  Fixed with the **one-command-one-turn doctrine** (flash's proposal,
+  refined): acknowledge, execute the single commanded action, callout,
+  stop; monitoring never authorizes inputs; no multi-leg maneuvers in
+  one turn; a self-check circuit breaker ("many tool calls without
+  speaking — stop and speak"); discipline holds especially in
+  emergencies. The trigger word excised from the instructions, the
+  wait_for_state docstring, and the >8-conditions error message.
+  §10 records the pitfall. Suite 119/119 (wording only).
+- **2026-12-18** — Doctrine refinement (flash's proposal, live-tested
+  feedback): "speak first, then monitor." The single-callout flow
+  left the initial readback's timing ambiguous; the corrected pattern
+  is the real two-callout CRM sequence — initial readback in text
+  before or alongside the tool calls ("Gear up selected"), never
+  silent while wait_for_state blocks, then the final confirmation
+  ("Gear up and locked... three green") and yield. Front-loading the
+  communication structurally prevents the silent-loop failure: any
+  capture now begins after a visible acknowledgment. The
+  wait_for_state paragraph and docstring aligned; the phraseology
+  guidance's two-step pattern ("Gear up... three green") and the
+  monitoring doctrine now state the same principle explicitly.
+  Suite 119/119 (wording only).
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

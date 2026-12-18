@@ -5,8 +5,9 @@ This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
 over MCP: reading the aircraft state, setting FCU targets, tuning radios,
 setting the transponder, selecting flaps and gear, working the FCU buttons,
 engaging the autopilot, and setting baro references, radio courses, the
-autobrake, the EFIS/ND panel, capturing the ND screen, and reading and
-working the MCDU — all on the pilot flying's command. The human remains pilot
+autobrake, the EFIS/ND panel, capturing the ND screen, reading and
+working the MCDU, and watching for flight-state milestones — all on the
+pilot flying's command. The human remains pilot
 flying; there are no tools here for the stick, thrust levers, rudder, or
 brakes.
 
@@ -45,6 +46,7 @@ import argparse
 import asyncio
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -279,6 +281,34 @@ retry). OVFY must be typed first. Route revisions create a temporary
 flight plan shown in yellow: read it back to the PF and await explicit
 confirmation before pressing INSERT* (LSK6R) or ←ERASE (LSK6L). Call out
 completed entries: "Cost Index 20 set", "V-speeds 138, 140, 145 set".
+
+wait_for_state blocks until property conditions are met or its timeout
+expires. When the PF announces an action with an asynchronous outcome
+(engine start, gear transit, level-off), read the command back, then
+call it with the milestone conditions right away — do not wait for the
+PF to prompt you — then announce the result ("Engine 2 available,
+stabilized at idle") and stop. On timeout, report the last observed
+values honestly ("no light-off within 90 seconds"). Condition syntax
+and the recommended property catalog are in the tool description.
+
+One command, one turn: you are flying with a human pilot in real time.
+Speak first, then monitor: when the PF commands an action involving
+physical transit or delay (engine start, gear retraction, flap transit,
+level-off), emit your initial readback in text before or alongside the
+tool calls ("Gear up selected", "Flaps 0 selected") — never remain
+silent while wait_for_state blocks. Once the milestone is confirmed,
+emit your final callout ("Gear up and locked... three green") and yield
+the turn back to the PF. Never fly multi-leg maneuvers autonomously
+(not downwind, base, and final in one response). wait_for_state
+observes the single immediate outcome of the PF's current command —
+once that milestone is met, finish the callout and stop: no
+uncommanded maneuvers, heading changes, further waits, or repeated
+screenshot pulls in the same turn. Monitoring never authorizes inputs —
+every control change needs its own PF command. Answer the PF's
+questions in your text output, and if you notice you are making many
+tool calls without speaking, stop and speak. The discipline holds
+especially in an emergency: the PF commands, you execute and monitor
+one item at a time.
 
 Be concise and use standard Airbus phraseology: "Speed 250 selected", "Heading
 280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on. For flaps
@@ -2229,6 +2259,195 @@ async def get_ecam_image(
             },
         },
     ]
+
+
+# ---------------------------------------------------------------------------
+# wait_for_state: blocking property monitoring
+# ---------------------------------------------------------------------------
+
+WAIT_TIMEOUT_MAX = 300.0
+WAIT_POLL_INTERVAL = 0.25
+WAIT_MAX_CONDITIONS = 8
+
+_WAIT_CONDITION_RE = re.compile(
+    r"^\s*(/\S+)\s*(>=|<=|==|!=|>|<)\s*([+-]?[\d.]+|true|false)\s*$",
+    re.IGNORECASE,
+)
+
+_WAIT_OPS = {
+    ">=": lambda a, v: a >= v,
+    "<=": lambda a, v: a <= v,
+    "==": lambda a, v: a == v,
+    "!=": lambda a, v: a != v,
+    ">": lambda a, v: a > v,
+    "<": lambda a, v: a < v,
+}
+
+
+def _wait_parse_conditions(conditions: list[str]) -> list[dict[str, Any]]:
+    """Parse '<path> <op> <value>' conditions; error on anything else."""
+    parsed = []
+    for raw in conditions:
+        m = _WAIT_CONDITION_RE.fullmatch(str(raw))
+        if not m:
+            raise ToolError(
+                f"condition {raw!r} does not parse; use "
+                "'<property-path> <op> <number|true|false>' with op one "
+                "of >= <= == != > <"
+            )
+        path, op, value = m.group(1), m.group(2), m.group(3).lower()
+        if value in ("true", "false"):
+            target = 1.0 if value == "true" else 0.0
+        else:
+            try:
+                target = float(value)
+            except ValueError:
+                raise ToolError(
+                    f"condition {raw!r}: {value!r} is not a number"
+                ) from None
+        parsed.append({"path": path, "op": op, "value": target})
+    return parsed
+
+
+def _wait_actual(raw: Any) -> float | None:
+    """Coerce a property value to float for comparison; None if not comparable."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return 1.0 if raw else 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+@mcp.tool
+async def wait_for_state(
+    conditions: list[str],
+    match: Literal["all", "any"] = "all",
+    timeout_s: int = 60,
+) -> dict[str, Any]:
+    """Block until property conditions are met or the timeout expires.
+
+    Args:
+        conditions: Property conditions as "<path> <op> <value>", e.g.
+            "/engines/engine[1]/n2 >= 19" or
+            "/fdm/jsbsim/gear/unit[0]/pos-norm > 0.99". Ops: >= <= == !=
+            > <. Values: numbers, or true/false for boolean properties.
+            All conditions must reference distinct existing numeric or
+            boolean properties (validated before waiting).
+        match: "all" waits until every condition is met; "any" until at
+            least one is.
+        timeout_s: Wall-clock seconds to wait (0-300, default 60). 0
+            performs a single immediate check.
+
+    Use this to monitor asynchronous events instead of waiting for the
+    PF to prompt you: when the PF announces an action (engine start,
+    gear transit, level-off), read the command back first, then call
+    this with the milestone conditions, announce the result, and stop —
+    one command, one turn (see the server instructions). Never chain
+    further waits or make uncommanded inputs; the next action belongs
+    to a new PF command. On timeout, report the last observed values
+    honestly.
+
+    Recommended properties (verified live):
+      Engines: /engines/engine[N] is 0-INDEXED: engine[0] = Engine 1,
+        engine[1] = Engine 2, and engine[2] is THE APU -- its n1 is APU
+        RPM (monitor it for APU start/availability; NEVER for Engine 2).
+        Children: n1, n2 (percent), egt-degf, epr, oil-pressure-psi,
+        fuel-flow_pph, running (bool), cranking (bool), state (3 =
+        running)
+      Gear: /fdm/jsbsim/gear/unit[N] is 0-indexed: unit[0] = nose,
+        unit[1] = left main, unit[2] = right main; pos-norm
+        (1 = down locked). /fdm/jsbsim/position/wow (bool)
+      Warnings: /ECAM/warnings/master-warning-light,
+        /ECAM/warnings/master-caution-light (bools)
+      Flight: /instrumentation/airspeed-indicator/indicated-speed-kt,
+        /instrumentation/altimeter/indicated-altitude-ft,
+        /position/gear-agl-ft (radio altitude),
+        /orientation/heading-magnetic-deg
+      Autopilot: /it-autoflight/output/ap1, ap2, athr (bools)
+
+    Indexing note: bracketed array paths ([N]) are 0-indexed throughout
+    this aircraft, while Airbus-numbered names are spelled out (e.g.
+    /systems/fadec/control-1/detent is Engine 1's). Do not translate
+    "Engine 1" to engine[1] -- that is Engine 2.
+
+    Returns {met, elapsed_s, paused, timeout_s, match, conditions} with
+    each condition's actual value. The poll interval is 250 ms. The
+    sim's paused state is reported so a frozen wait reads as "pends,
+    sim paused" rather than a hung start.
+    """
+    if match not in ("all", "any"):
+        raise ToolError('match must be "all" or "any"')
+    if not conditions:
+        raise ToolError("provide at least one condition")
+    if len(conditions) > WAIT_MAX_CONDITIONS:
+        raise ToolError(
+            f"at most {WAIT_MAX_CONDITIONS} conditions per call; wait "
+            "for the most critical ones"
+        )
+    timeout_s = max(0, min(int(WAIT_TIMEOUT_MAX), int(timeout_s)))
+
+    parsed = _wait_parse_conditions(conditions)
+    paths = {f"c{i}": c["path"] for i, c in enumerate(parsed)}
+
+    # Validate everything before waiting: a typo'd path or a
+    # non-numeric property must fail fast, not after the timeout.
+    initial = await FG.get_many(paths)
+    for i, condition in enumerate(parsed):
+        raw = initial[f"c{i}"]
+        if raw is None:
+            raise ToolError(
+                f"condition {i + 1}: property not found: {condition['path']}"
+            )
+        if _wait_actual(raw) is None:
+            raise ToolError(
+                f"condition {i + 1}: {condition['path']} holds {raw!r}, "
+                "which is not numeric or boolean; only numeric/boolean "
+                "properties can be monitored"
+            )
+
+    def _evaluate(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        results = []
+        for i, condition in enumerate(parsed):
+            value = raw[f"c{i}"]
+            actual = _wait_actual(value)
+            ok = actual is not None and _WAIT_OPS[condition["op"]](
+                actual, condition["value"]
+            )
+            results.append(
+                {
+                    "path": condition["path"],
+                    "op": condition["op"],
+                    "value": condition["value"],
+                    "actual": value,
+                    "met": ok,
+                }
+            )
+        return results
+
+    start = time.monotonic()
+    while True:
+        raw = await FG.get_many(paths)
+        results = _evaluate(raw)
+        met = (
+            all(r["met"] for r in results)
+            if match == "all"
+            else any(r["met"] for r in results)
+        )
+        elapsed = time.monotonic() - start
+        if met or elapsed >= timeout_s:
+            paused = bool(await FG.value("/sim/freeze/master"))
+            return {
+                "met": met,
+                "elapsed_s": round(elapsed, 2),
+                "paused": paused,
+                "timeout_s": timeout_s,
+                "match": match,
+                "conditions": results,
+            }
+        await asyncio.sleep(WAIT_POLL_INTERVAL)
 
 
 

@@ -47,6 +47,7 @@ That means the PM uses the **same FCU code path** as the 3D cockpit and the
 | `press_mcdu_keys` | Types and presses on the MCDU (page keys, LSKs, slew keys, scratchpad text) and returns the settled screen. Navigation is the PM's responsibility; entered data stays PF-commanded. Route revisions require explicit PF confirmation before INSERT/ERASE |
 | `get_pfd_image` | PFD screenshot (left/right) as an image plus text anchors: IAS, Mach, altitude, V/S, heading, FMA modes, engaged APs, baro reference |
 | `get_ecam_image` | ECAM screenshot (upper = engine/warning, lower = system display) as an image plus text anchors: master warning/caution states and fuel total |
+| `wait_for_state` | Blocks until property conditions are met or the timeout expires — the PM monitors async events (engine spool, gear transit, level-off) and announces milestones without waiting for a prompt. One command, one turn: the PM watches the single commanded outcome, calls it, and yields back |
 
 Deliberately not implemented: the stick, thrust levers, rudder, and brakes —
 per Airbus CRM the thrust levers permanently belong to the PF. Also not yet:
@@ -222,7 +223,7 @@ the tools call, including the gear lever latch, the 1+F flip-flop, the
 APPR/LOC arm/disarm branches, the autopilot FBW gate, and the autobrake
 arming preconditions. It also seeds the EFIS panels and route waypoints,
 and serves `/screenshot` for the ND capture tests. `tests/test_fg_pm.py`
-exercises all 24 tools: happy paths, every guard and precondition error,
+exercises all 25 tools: happy paths, every guard and precondition error,
 the pause-aware queued-action behaviors, and the ND image contract
 (image + telemetry blocks through the real FastMCP client). No simulator,
 no MCP client, exits non-zero on any failure.
