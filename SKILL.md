@@ -947,27 +947,32 @@ Nasal memory, default page `door`) — the screenshot shows it.
 
 ### 7.1 Current tools
 
+Signatures show each tool's Python parameters exactly as declared:
+`name=default` is optional (the default applies when omitted), a bare
+`name` is required. Allowed values for string parameters are in the
+Behavior column. Defaults match the MCP schema clients see.
+
 | Tool | Signature | Behavior |
 | --- | --- | --- |
 | `get_state` | `()` | Snapshot of sim (aircraft, paused flag, **sim clock**: `time.gmt` date-time, `time.gmt_string` HH:MM:SS Zulu, `time.speed_up` rate — flight time, not wall time; route-manager ETAs use it), flight, situation (fuel, baro, QNH, wind, parking brake, autobrake, speedbrake, route telemetry: TO/next waypoint, distance remaining), **efis (both panels: mode, range, overlays, navaid selectors)**, FCU, AP/FMA, radios (frequencies, courses, transponder), warnings. Every setting tool's state is visible here. |
 | `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
 | `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls; accepts HDG 0 or HDG_HLD 3 — both engage as HDG, per FCU.nas; writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
-| `tune_radio` | `(kind="com"|"nav", radio, mhz)` | COM1–3 or NAV1–2 active frequency; validates ranges; verifies. |
+| `tune_radio` | `(kind, radio, mhz)` | COM1–3 or NAV1–2 active frequency; `kind` is "com" or "nav"; validates ranges; verifies. |
 | `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
 | `set_flaps` | `(position)` | FLAPS lever detent 0/1/2/3/"FULL"; writes the same value fpctl sends; waits for the derived chain (`flaps-input` -> flip-flop -> `flaps-pos` -> cmds) to settle; reports the resolved config and surface positions; surface travel is async, confirm via `get_state`. |
 | `set_gear` | `(command)` | "up"/"down"; refuses UP while weight-on-wheels (the lever latch, as a PM challenge); calls the aircraft's latched `controls.gearDown`; verifies lever and command; reports legs and transit state; travel is async (~11 s to lock up, ~16 s to lock down, per-leg rates in §6.11). |
 | `press_fcu_button` | `(button)` | LOC/APPR/SPD-MACH/HDG-TRK via `FCUController`; before/after state comparison; airborne-required and paused cases raise with the source-verified reasons; unit toggles verify the flip. EXPED/METRIC excluded (§6.10). |
-| `set_autopilot` | `(ap1, ap2, athr, fd1, fd2)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
+| `set_autopilot` | `(ap1=None, ap2=None, athr=None, fd1=None, fd2=None)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
 | `set_vertical_speed` | `(fpm)` | Switches the display out of TRK/FPA if needed (TRKFPA), engages via `VSPull`, writes the knob-rounded target, replicates the `vs-fcu-display` window format; verified on input and engaged output; airborne-only; pause-aware. |
 | `set_fpa` | `(degrees)` | Switches the display to TRK/FPA if needed, engages via `VSPull`, writes the 0.1°-rounded target clamped ±9.9; verified; airborne-only; pause-aware. |
 | `set_vertical_mode` | `(mode)` | "open" = ALT knob pull → FLCH (SPD CLB/SPD DES), "managed" = ALT knob push → CLB/DES (both engage through output vert 4 per the FMGC source); direction automatic from altDiff; ALT CAP within 250 ft; airborne-only; pause-aware. |
 | `set_speedbrake` | `(position)` | down/arm/half/full: writes the lever axis and ARM latch in the aircraft's required order (latch cancels past 0.1); settle-verifies the derived lever mapping; pause-aware; reports deployment. fpctl has no speedbrake control. |
-| `set_baro` | `(std, inhg, hpa)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. |
+| `set_baro` | `(std=False, inhg=None, hpa=None)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. Provide either std=True or exactly one of inhg=/hpa= — never both (the tool raises). |
 | `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
 | `set_autobrake` | `(mode)` | `systems.Autobrake.arm_autobrake` + mode verification; LO/MED airborne-only, MAX = ground RTO (below 40 kt) — preconditions in the error. |
 | `set_parking_brake` | `(on)` | Write + verify; ON refused while airborne (PM challenge). |
-| `set_efis_nd` | `(side="right", mode, range_nm, overlays, navaid1, navaid2)` | One side's EFIS panel at a time (efis[0]/[1]). The FO side is the PM's **own display, at PM discretion**; the Captain's side is the PF's display, request-only (§7.2 rule 7). Native mode strings with Airbus names in the docstring; range 10-320; overlays keyed by panel label (case/dot-tolerant), omitted keys untouched; navaid selectors OFF/VOR/ADF (-1/0/1). Whole request validated before any write; every value readback-verified. Direct property writes — take effect immediately even paused (§6.14). |
+| `set_efis_nd` | `(side="right", mode=None, range_nm=None, overlays=None, navaid1=None, navaid2=None)` | One side's EFIS panel at a time (efis[0]/[1]). The FO side is the PM's **own display, at PM discretion**; the Captain's side is the PF's display, request-only (§7.2 rule 7). Native mode strings with Airbus names in the docstring; range 10-320; overlays keyed by panel label (case/dot-tolerant), omitted keys untouched; navaid selectors OFF/VOR/ADF (-1/0/1). Whole request validated before any write; every value readback-verified. Direct property writes — take effect immediately even paused (§6.14). |
 | `get_nd_image` | `(side="right")` | Captures the ND (canvasindex 9/10) as a PNG and returns two MCP blocks: ImageContent for vision-capable clients, TextContent with the panel settings and route telemetry for everyone. Works while paused. |
 | `get_mcdu_text` | `(side="right")` | Walks the MCDU canvas (pure property reads, no Nasal object access) and returns the screen in the agreed dual JSON: LSK-mapped rows with colors (mapped via the live `/MCDUC/colors` palette), FCOM glyph semantics, `@`→Δ overfly, TMPY state, and the 14×24 text block. Generic entry-box synthesis (any group with rect* children); honest nulls (`flight_number`/`page`). Works while paused. |
 | `press_mcdu_keys` | `(keys, side="right", inter_key_ms=100, settle_ms=500)` | Presses keys via the aircraft's four Nasal handlers (routing per key class, §6.8), expanding non-canonical strings character-by-character. Strict validation before any press: near-miss key-name guard, unsupported-character errors, 22-char scratchpad cap, MENU-page guard (LSK1L first), sequence caps. Delays Python-side. Returns the settled screen plus a `pressed` echo. The FO's MCDU is the PM's unit; navigation is PM responsibility, content stays PF-commanded. |
@@ -1967,6 +1972,12 @@ Ordered by value and risk:
   guidance's two-step pattern ("Gear up... three green") and the
   monitoring doctrine now state the same principle explicitly.
   Suite 119/119 (wording only).
+- **2026-12-21** — §7.1 Signature column normalized: every parameter
+  now shows its default exactly as declared (four rows had elided
+  `=None`, one faked a default — `tune_radio`'s kind has none — and
+  one used non-Python pipe syntax). A convention legend precedes the
+  table: `name=default` optional, bare `name` required; allowed
+  string values live in the Behavior column. Doc-only change.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
