@@ -43,7 +43,9 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 - Bob prefers a **measured, building-block approach**. Make one coherent change
   at a time, explain it, and let him review before moving on.
 - Do not launch FlightGear, touch the fpctl hardware, or change global
-  configuration without asking first.
+  configuration without asking first. **Never start fgfs on your own** — if
+  a live test needs the sim and it is not running, stop and ask Bob to
+  start it (rule added 2026-12-21).
 - Bob knows the A320-family internals well. Ask before assuming; use the
   reference repos instead of guessing.
 - Keep summaries concrete: exact files, commands, property paths, and observed
