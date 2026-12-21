@@ -6,7 +6,8 @@ over MCP: reading the aircraft state, setting FCU targets, tuning radios,
 setting the transponder, selecting flaps and gear, working the FCU buttons,
 engaging the autopilot, and setting baro references, radio courses, the
 autobrake, the EFIS/ND panel, capturing the ND screen, reading and
-working the MCDU, and watching for flight-state milestones — all on the
+working the MCDU, watching for flight-state milestones, and looking up
+airport information — all on the
 pilot flying's command. The human remains pilot
 flying; there are no tools here for the stick, thrust levers, rudder, or
 brakes.
@@ -189,6 +190,25 @@ class FgLink:
                 f"{response.status_code} {response.text[:200]!r}"
             )
 
+    async def navdb(self, params: dict[str, str]) -> dict[str, Any]:
+        """Query FlightGear's /navdb endpoint (GeoJSON responses)."""
+        try:
+            async with self._lock:
+                response = await self._client.get("/navdb", params=params)
+        except httpx.HTTPError as exc:
+            raise ToolError(
+                f"cannot reach FlightGear at {self.base_url}: {exc}"
+            ) from exc
+        if response.status_code >= 400:
+            raise ToolError(
+                f"navdb query failed: HTTP {response.status_code} "
+                f"{response.text[:200]!r}"
+            )
+        try:
+            return response.json()
+        except ValueError:
+            raise ToolError("invalid JSON from FlightGear navdb") from None
+
     async def screenshot(self, canvas_index: int) -> bytes:
         """Fetch a canvas screenshot as PNG bytes (via /screenshot).
 
@@ -290,6 +310,11 @@ PF to prompt you — then announce the result ("Engine 2 available,
 stabilized at idle") and stop. On timeout, report the last observed
 values honestly ("no light-off within 90 seconds"). Condition syntax
 and the recommended property catalog are in the tool description.
+
+get_airport_info pulls airport data from FlightGear's nav database:
+runways, comm frequencies (tower, ground, ATIS, approach), and ILS
+approaches with frequency and localizer course. Use it for approach
+briefings.
 
 One command, one turn: you are flying with a human pilot in real time.
 Speak first, then monitor: when the PF commands an action involving
@@ -2449,6 +2474,154 @@ async def wait_for_state(
             }
         await asyncio.sleep(WAIT_POLL_INTERVAL)
 
+
+
+# ---------------------------------------------------------------------------
+# get_airport_info
+# ---------------------------------------------------------------------------
+
+_M_TO_FT = 3.28084
+
+
+def _airport_comm_by_role(comm_list: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Organize raw comm entries [{id, mhz}] into {role: [freqs]}."""
+    comm: dict[str, list[float]] = {}
+    for entry in comm_list:
+        role = (entry.get("id") or "").strip().upper()
+        mhz = entry.get("mhz")
+        if role and mhz is not None:
+            comm.setdefault(role, []).append(round(float(mhz), 3))
+    return comm
+
+
+def _ils_runway_match(
+    ils_name: str, ils_course: Any, runways: list[dict[str, Any]]
+) -> str | None:
+    """Match an ILS to its runway by name (primary) or course (fallback)."""
+    for rw in runways:
+        if rw.get("id") and rw["id"] in ils_name:
+            return rw["id"]
+    if ils_course is None:
+        return None
+    try:
+        course = float(ils_course)
+    except (TypeError, ValueError):
+        return None
+    for rw in runways:
+        try:
+            if abs(float(rw["heading_deg"]) - course) < 5:
+                return rw["id"]
+        except (TypeError, ValueError, KeyError):
+            continue
+    return None
+
+
+@mcp.tool
+async def get_airport_info(
+    airport_id: str,
+    include_ils: bool = True,
+    range_nm: int = 30,
+) -> dict[str, Any]:
+    """Look up airport info from FlightGear's nav database (PM action).
+
+    Args:
+        airport_id: Airport ICAO or IATA code (case-insensitive, e.g.
+            "KRDU"). Returns name, elevation, runways, and comm
+            frequencies (tower, ground, ATIS, approach, departure).
+        include_ils: Also fetch ILS approaches in range, matched to
+            runways — each carries frequency MHz and localizer course
+            for the RAD NAV page.
+        range_nm: Search radius for ILS transmitters (default 30 NM).
+
+    Use this for approach briefings: tower frequency for the radio,
+    ILS frequency and course for the RAD NAV page. The data comes from
+    FlightGear's nav database, not the FMGC.
+    """
+    airport_id = airport_id.strip().upper()
+    if not airport_id or not re.fullmatch(r"[A-Z0-9]{3,4}", airport_id):
+        raise ToolError(
+            f"airport_id {airport_id!r} must be a 3-4 character ICAO or "
+            "IATA code (letters and digits only)"
+        )
+    range_nm = max(1, min(200, int(range_nm)))
+
+    raw = await FG.navdb({"q": "airport", "id": airport_id, "i": "y"})
+    features = raw.get("features") or []
+    if not features:
+        raise ToolError(
+            f"airport {airport_id!r} not found in FlightGear's nav "
+            "database. Check the ICAO/IATA code."
+        )
+    props = features[0].get("properties") or {}
+
+    # Position from the Point geometry (for the ILS range query)
+    lat: Any = None
+    lon: Any = None
+    geoms = (features[0].get("geometry") or {}).get("geometries") or []
+    for geom in geoms:
+        if geom.get("type") == "Point":
+            coords = geom.get("coordinates") or []
+            if len(coords) >= 2:
+                lon, lat = coords[0], coords[1]
+            break
+
+    elevation_m = props.get("elevation-m")
+    runways_raw = props.get("runways") or []
+    runways = []
+    for rw in runways_raw:
+        runways.append(
+            {
+                "id": rw.get("id"),
+                "length_ft": round(float(rw.get("length_m", 0)) * _M_TO_FT)
+                if rw.get("length_m") is not None
+                else None,
+                "heading_deg": rw.get("heading_deg"),
+                "surface": rw.get("surface"),
+            }
+        )
+
+    result: dict[str, Any] = {
+        "airport": {
+            "id": props.get("id") or airport_id,
+            "name": props.get("name"),
+            "elevation_ft": round(float(elevation_m) * _M_TO_FT)
+            if elevation_m is not None
+            else None,
+            "runways": runways,
+            "comm": _airport_comm_by_role(props.get("comm") or []),
+        },
+    }
+
+    if include_ils and lat is not None and lon is not None:
+        raw_ils = await FG.navdb(
+            {
+                "q": "findWithinRange",
+                "lat": str(lat),
+                "lon": str(lon),
+                "range": str(range_nm),
+                "type": "ils",
+                "i": "y",
+            }
+        )
+        ils_list = []
+        for feature in raw_ils.get("features") or []:
+            p = feature.get("properties") or {}
+            name = p.get("name") or ""
+            ils_list.append(
+                {
+                    "id": p.get("id"),
+                    "name": name,
+                    "frequency_mhz": p.get("frequency"),
+                    "course_deg": p.get("localizer-course"),
+                    "runway": _ils_runway_match(
+                        name, p.get("localizer-course"), runways_raw
+                    ),
+                    "range_nm": p.get("range_nm"),
+                }
+            )
+        result["ils"] = ils_list
+
+    return result
 
 
 # ---------------------------------------------------------------------------

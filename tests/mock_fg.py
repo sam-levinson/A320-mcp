@@ -818,6 +818,110 @@ class MockFG:
 
     # -- HTTP surface ----------------------------------------------------------
 
+    # /navdb fixture: one airport (KRDU-shape) and its ILS approaches.
+    NAVDB_AIRPORT_KRDU = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "GeometryCollection",
+                    "geometries": [
+                        {
+                            "type": "Point",
+                            "coordinates": [-78.785598, 35.875863, 132.588],
+                        }
+                    ],
+                },
+                "properties": {
+                    "name": "Raleigh Durham Intl",
+                    "id": "KRDU",
+                    "type": "airport",
+                    "elevation-m": 132.588,
+                    "runways": [
+                        {
+                            "id": "05L",
+                            "length_m": 3047,
+                            "width_m": 45.72,
+                            "surface": "concrete",
+                            "heading_deg": 45.144561,
+                            "stopway_m": 60.96,
+                        },
+                        {
+                            "id": "23R",
+                            "length_m": 3047,
+                            "width_m": 45.72,
+                            "surface": "concrete",
+                            "heading_deg": 225.158588,
+                            "stopway_m": 60.96,
+                        },
+                        {
+                            "id": "05R",
+                            "length_m": 2286,
+                            "width_m": 45.72,
+                            "surface": "asphalt",
+                            "heading_deg": 45.131794,
+                        },
+                        {
+                            "id": "23L",
+                            "length_m": 2286,
+                            "width_m": 45.72,
+                            "surface": "asphalt",
+                            "heading_deg": 225.142310,
+                        },
+                    ],
+                    "longestRwyLength_m": 3047,
+                    "longestRwyHeading_deg": 45.144561,
+                    "longestRwySurface": "concrete",
+                    "metar": True,
+                    "comm": [
+                        {"id": "GND", "mhz": 121.9},
+                        {"id": "GND", "mhz": 121.7},
+                        {"id": "TWR", "mhz": 127.45},
+                        {"id": "TWR", "mhz": 119.3},
+                        {"id": "ATIS", "mhz": 123.8},
+                        {"id": "APP", "mhz": 128.3},
+                        {"id": "APP", "mhz": 124.95},
+                        {"id": "DEP", "mhz": 125.3},
+                        {"id": "CLNC DEL", "mhz": 120.1},
+                        {"id": "CTAF/UNICOM", "mhz": 123.05},
+                    ],
+                },
+                "id": "KRDU",
+            }
+        ],
+    }
+
+    NAVDB_ILS_KRDU = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {
+                    "name": "KRDU 05L ILS-cat-I",
+                    "id": "IGKK",
+                    "type": "ILS",
+                    "frequency": 109.1,
+                    "localizer-course": 45.03,
+                    "range_nm": 18,
+                },
+                "id": "IGKK",
+            },
+            {
+                "type": "Feature",
+                "properties": {
+                    "name": "KRDU 23L ILS-cat-I",
+                    "id": "ILEI",
+                    "type": "ILS",
+                    "frequency": 108.5,
+                    "localizer-course": 225.0,
+                    "range_nm": 18,
+                },
+                "id": "ILEI",
+            },
+        ],
+    }
+
     def _make_handler(self):
         mock = self
 
@@ -847,6 +951,36 @@ class MockFG:
                     if index in ("5", "9", "10", "11", "12", "13"):
                         return self._send(200, PNG_1PX, "image/png")
                     return self._send(404, "no such canvas", "text/plain")
+
+                # Nav database: serve the seeded fixture
+                if path == "/navdb":
+                    query = parse_qs(parsed.query)
+                    q = query.get("q", [""])[0]
+                    if q == "airport":
+                        airport_id = query.get("id", [""])[0].upper()
+                        if airport_id == "KRDU":
+                            return self._send(
+                                200, json.dumps(mock.NAVDB_AIRPORT_KRDU)
+                            )
+                        return self._send(
+                            200,
+                            json.dumps(
+                                {"type": "FeatureCollection", "features": []}
+                            ),
+                        )
+                    if q == "findWithinRange":
+                        query_type = query.get("type", [""])[0]
+                        if query_type == "ils":
+                            return self._send(
+                                200, json.dumps(mock.NAVDB_ILS_KRDU)
+                            )
+                        return self._send(
+                            200,
+                            json.dumps({"type": "FeatureCollection", "features": []}),
+                        )
+                    return self._send(
+                        400, "{ 'error': 'bad request' }"
+                    )
 
                 if not path.startswith("/json/"):
                     return self._send(404, "{}")
