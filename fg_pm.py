@@ -6,8 +6,8 @@ over MCP: reading the aircraft state, setting FCU targets, tuning radios,
 setting the transponder, selecting flaps and gear, working the FCU buttons,
 engaging the autopilot, and setting baro references, radio courses, the
 autobrake, the EFIS/ND panel, capturing the ND screen, reading and
-working the MCDU, watching for flight-state milestones, and looking up
-airport information — all on the
+working the MCDU, watching for flight-state milestones, looking up
+airport information, and working the clock's timers — all on the
 pilot flying's command. The human remains pilot
 flying; there are no tools here for the stick, thrust levers, rudder, or
 brakes.
@@ -316,6 +316,14 @@ runways, comm frequencies (tower, ground, ATIS, approach), and ILS
 approaches with frequency and localizer course. Use it for approach
 briefings.
 
+set_clock controls your ND chronometer and the clock's elapsed-time
+counter. Start the chrono on engine start (starter duty limits), hold
+timing, or approach timing; run the ET for block time. To race the
+chrono against a milestone, use wait_for_state with match="any" —
+e.g. ["/engines/engine[1]/n2 >= 19",
+"/instrumentation/ndchrono[1]/elapsetime-sec >= 120"] fires when
+either the engine reaches idle or the starter limit is hit.
+
 One command, one turn: you are flying with a human pilot in real time.
 Speak first, then monitor: when the PF commands an action involving
 physical transit or delay (engine start, gear retraction, flap transit,
@@ -369,6 +377,7 @@ SIM_PATHS = {
     "gmt": "/sim/time/gmt",
     "gmt_string": "/sim/time/gmt-string",
     "speed_up": "/sim/speed-up",
+    "nd_chrono_sec": "/instrumentation/ndchrono[1]/elapsetime-sec",
     "fcu_working": "/FMGC/FCU-working",
 }
 
@@ -620,6 +629,7 @@ async def get_state() -> dict[str, Any]:
         "gmt_string": sim.pop("gmt_string"),
         "speed_up": sim.pop("speed_up"),
     }
+    sim["nd_chrono_sec"] = sim.pop("nd_chrono_sec")
     return {
         "sim": sim,
         "flight": flight,
@@ -2392,6 +2402,10 @@ async def wait_for_state(
         /position/gear-agl-ft (radio altitude),
         /orientation/heading-magnetic-deg
       Autopilot: /it-autoflight/output/ap1, ap2, athr (bools)
+      Chrono: /instrumentation/ndchrono[1]/elapsetime-sec (the FO's
+        ND chronometer; use with match="any" to race it against a
+        milestone — e.g. starter limit vs. light-off, or the hold
+        outbound leg timer)
 
     Indexing note: bracketed array paths ([N]) are 0-indexed throughout
     this aircraft, while Airbus-numbered names are spelled out (e.g.
@@ -2622,6 +2636,83 @@ async def get_airport_info(
         result["ils"] = ils_list
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Clock: ND chronometer and elapsed-time counter
+# ---------------------------------------------------------------------------
+
+# The aircraft implements three timing mechanisms (Nasal/Panels/clock.nas):
+# the ND chrono (glare-shield CHRONO button, a state selector on the EFIS
+# input), the clock panel's own CHR (a momentary push button), and the
+# clock's ET counter (a state selector). The tool drives the ND chrono
+# (the operationally relevant one -- it shows on the FO's ND) and the ET,
+# both via clean state-selector writes. The clock panel CHR is skipped
+# (redundant with the ND chrono, messier momentary-button interface).
+# ND chrono: 0=reset, 1=start, 2=stop. ET: 0=RUN, 1=STOP, 2=RESET.
+_CLOCK_CHRONO_INPUT = "/instrumentation/efis[1]/inputs/CHRONO"
+_CLOCK_ET_SELECTOR = "/instrumentation/clock/et/et-selector"
+_CLOCK_CHRONO_VALUE = {"reset": 0, "start": 1, "stop": 2}
+_CLOCK_ET_VALUE = {"run": 0, "stop": 1, "reset": 2}
+
+_CLOCK_READ_PATHS = {
+    "chrono_sec": "/instrumentation/ndchrono[1]/elapsetime-sec",
+    "chrono_text": "/instrumentation/ndchrono[1]/text",
+    "et_sec": "/instrumentation/clock/et/elapsetime-sec",
+    "et_text": "/instrumentation/clock/et/elapsed-string",
+    "utc": "/instrumentation/clock/indicated-string",
+}
+
+
+@mcp.tool
+async def set_clock(
+    chrono: Literal["start", "stop", "reset"] | None = None,
+    elapsed_time: Literal["run", "stop", "reset"] | None = None,
+) -> dict[str, Any]:
+    """Control the ND chronometer and the clock's ET counter (PM action).
+
+    Args:
+        chrono: The FO's ND chronometer (glare-shield CHRONO):
+            "start" begins or resumes timing, "stop" pauses (the value
+            is kept), "reset" zeroes it. Used for starter duty limits,
+            hold timing, and approach timing.
+        elapsed_time: The clock's elapsed-time counter (the RUN/STP/RST
+            switch): "run" starts or resumes, "stop" pauses, "reset"
+            zeroes. Used for block/flight time.
+
+    Provide at least one action. Returns the current state of both
+    timers (elapsed seconds and display strings) plus the UTC clock.
+    """
+    if chrono is None and elapsed_time is None:
+        raise ToolError("provide chrono=, elapsed_time=, or both")
+
+    if chrono is not None:
+        if chrono not in _CLOCK_CHRONO_VALUE:
+            raise ToolError(
+                f'chrono must be "start", "stop", or "reset" (got {chrono!r})'
+            )
+        await FG.set(_CLOCK_CHRONO_INPUT, _CLOCK_CHRONO_VALUE[chrono])
+
+    if elapsed_time is not None:
+        if elapsed_time not in _CLOCK_ET_VALUE:
+            raise ToolError(
+                f'elapsed_time must be "run", "stop", or "reset" '
+                f"(got {elapsed_time!r})"
+            )
+        await FG.set(_CLOCK_ET_SELECTOR, _CLOCK_ET_VALUE[elapsed_time])
+
+    read = await FG.get_many(_CLOCK_READ_PATHS)
+    return {
+        "chrono": {
+            "elapsed_sec": read["chrono_sec"],
+            "display": read["chrono_text"],
+        },
+        "elapsed_time": {
+            "elapsed_sec": read["et_sec"],
+            "display": read["et_text"],
+        },
+        "utc": read["utc"],
+    }
 
 
 # ---------------------------------------------------------------------------

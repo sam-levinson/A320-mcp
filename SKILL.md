@@ -982,6 +982,7 @@ Behavior column. Defaults match the MCP schema clients see.
 | `get_ecam_image` | `(display="upper")` | Captures the ECAM (canvasindex 13 upper E/WD, 5 lower SD) as an image plus text anchors: master warning/caution states and the fuel total. The SD's selected page has no property — the image shows it. |
 | `wait_for_state` | `(conditions, match="all", timeout_s=60)` | **Blocks server-side** until property conditions (`<path> <op> <value>`, numeric/bool, up to 8) are met or the wall-clock timeout (0-300 s) expires; polls every 250 ms; returns `{met, elapsed_s, paused, conditions}` with actuals. Validated before waiting (parse errors, missing/non-numeric properties fail fast). The monitoring answer for turn-based agents: one model call before, one after — the PM announces async milestones (engine spool, gear transit, level-off) without a new prompt, **one command, one turn** (§10: no chaining, no uncommanded inputs). Property catalog in the docstring (engines `/engines/engine[N]/`, gear, warnings, flight, AP). |
 | `get_airport_info` | `(airport_id, include_ils=True, range_nm=30)` | Wraps FlightGear's `/navdb` GeoJSON endpoint. Returns the airport record (name, elevation ft, runways with lengths/headings, comm frequencies organized by role) plus ILS approaches in range with frequency MHz and localizer course, matched to runways by name or course. The approach-briefing data source: tower frequency for the radio, ILS frequency and course for the RAD NAV page. |
+| `set_clock` | `(chrono=None, elapsed_time=None)` | Controls the FO's ND chronometer (glare-shield CHRONO) and the clock's ET counter via their state-selector properties. `"start"/"stop"/"reset"` for the chrono, `"run"/"stop"/"reset"` for the ET. Returns both timers' elapsed seconds and display strings plus the UTC clock. get_state includes `nd_chrono_sec` in the sim block. |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
@@ -1041,11 +1042,11 @@ preconditions, side effects, and failure modes.
   `set_baro`, `set_course`, `set_autobrake`, `set_parking_brake`,
   `set_speedbrake`, `set_efis_nd`, `get_nd_image`, `get_mcdu_text`,
   `press_mcdu_keys`, `get_pfd_image`, `get_ecam_image`,
-  `wait_for_state`, `get_airport_info`.
+  `wait_for_state`, `get_airport_info`, `set_clock`.
 - Tests: `tests/mock_fg.py` (mock FlightGear with FCS derivation, pause
   semantics, a /screenshot endpoint, record-only MCDU key
   handlers, and a /navdb fixture) and `tests/test_fg_pm.py`
-  (123 tests, plain asyncio runner — see §9.1 for the policy).
+  (128 tests, plain asyncio runner — see §9.1 for the policy).
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -1294,7 +1295,7 @@ after every change:
   recording the last index requested). Mock precondition knobs
   (`/mock/wp-valid`, `/mock/crz-set`, `/mock/cost-index-set`,
   `/mock/fbw-ok`) let tests exercise failure paths.
-- `tests/test_fg_pm.py` — 123 tests over all 26 tools: happy paths, every
+- `tests/test_fg_pm.py` — 128 tests over all 27 tools: happy paths, every
   guard and precondition error, the pause-aware queued-action behaviors,
   the situation block (fuel total, baro in both units, EFIS unit labels),
   the EFIS panel round-trips (including the not-half-applied guarantee
@@ -1993,6 +1994,26 @@ Ordered by value and risk:
   airports (documented behavior). New `FgLink.navdb()` method for the
   `/navdb` endpoint. Suite 123/123, 26 tools. Rule added to §2: never
   start fgfs on your own.
+- **2026-12-21** — `set_clock` built (Flash's use-case proposal, refined
+  to drive the two state-selector mechanisms): the FO's ND chronometer
+  (glare-shield CHRONO, efis[1]/inputs/CHRONO) and the clock's ET
+  counter (et-selector), both via clean property writes. The clock
+  panel's own CHR momentary button is skipped (redundant with the ND
+  chrono, messier interface). Action names: start/stop/reset for the
+  chrono, run/stop/reset for the ET. Returns both timers' elapsed
+  seconds and display strings plus UTC. `get_state` includes
+  `nd_chrono_sec` in the sim block. Live-verified: start → 3.6 s →
+  stop → reset, and the ET running from Bob's session at 977 s reset
+  cleanly. Suite 128/128, 27 tools. Section-banner clobbering hit
+  twice during this build (fg_pm.py MCDU banner, test file airport
+  header) — the lesson is recorded here to break the pattern.
+- **2026-12-21** — `set_clock` docstring and instructions updated to
+  teach the chrono-threshold pattern: the ND chrono's elapsed seconds
+  are in the `wait_for_state` recommended catalog, and the instructions
+  show the `match="any"` composition (engine milestone vs. starter
+  limit). The chrono threshold is identified as the canonical first
+  event for the future push-event system. Doc-only change; suite
+  unchanged at 128/128.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

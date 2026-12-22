@@ -157,6 +157,15 @@ class MockFG:
             "/sim/time/gmt": "2026-12-14T21:10:50",
             "/sim/time/gmt-string": "21:10:50",
             "/sim/speed-up": 1,
+            # Clock: ND chrono and ET counter (state-selector interfaces;
+            # see Nasal/Panels/clock.nas for the listeners)
+            "/instrumentation/efis[1]/inputs/CHRONO": 0,
+            "/instrumentation/ndchrono[1]/elapsetime-sec": 0,
+            "/instrumentation/ndchrono[1]/text": "00:00",
+            "/instrumentation/clock/et/et-selector": 1,
+            "/instrumentation/clock/et/elapsetime-sec": 0,
+            "/instrumentation/clock/et/elapsed-string": "00:00",
+            "/instrumentation/clock/indicated-string": "21:10:50",
             "/FMGC/FCU-working": True,
             # FCU inputs
             "/it-autoflight/input/kts": 250,
