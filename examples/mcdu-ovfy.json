@@ -1,0 +1,64 @@
+{
+  "title": "FROM TMPY",
+  "page": "3333",
+  "temporary": true,
+  "arrows": { "left": true, "right": true, "up": false, "down": false },
+  "lines": [
+    {
+      "index": 1,
+      "left":   { "lsk": "LSK1L", "label": "",        "value": "KPHL09L", "color": "yellow" },
+      "center": {                 "label": "TIME",    "value": "-----",   "color": "white" },
+      "right":  { "lsk": "LSK1R", "label": "SPD/ALT", "value": "---/ 36", "color": "yellow" }
+    },
+    {
+      "index": 2,
+      "left":   { "lsk": "LSK2L", "label": "",        "value": "OOD",        "color": "yellow" },
+      "center": {                 "label": "BRG201°", "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK2R", "label": "14NM",    "value": "---/------", "color": "yellow" }
+    },
+    {
+      "index": 3,
+      "left":   { 
+        "lsk": "LSK3L", 
+        "label": "", 
+        "value": "TEBEEΔ", 
+        "color": "yellow",
+        "waypoint": { "ident": "TEBEE", "overfly": true }
+      },
+      "center": {                 "label": "TRK200°", "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK3R", "label": "8NM",     "value": "---/------", "color": "yellow" }
+    },
+    {
+      "index": 4,
+      "left":   { "lsk": "LSK4L", "label": "",        "value": "HAYDO",      "color": "yellow" },
+      "center": {                 "label": "",        "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK4R", "label": "18NM",    "value": "---/------", "color": "yellow" }
+    },
+    {
+      "index": 5,
+      "left":   { "lsk": "LSK5L", "label": "",        "value": "TRPOD",      "color": "yellow" },
+      "center": {                 "label": "",        "value": "-----",      "color": "white" },
+      "right":  { "lsk": "LSK5R", "label": "52NM",    "value": "---/------", "color": "yellow" }
+    },
+    {
+      "index": 6,
+      "left":   { 
+        "lsk": "LSK6L", 
+        "label": "TMPY", 
+        "value": "←ERASE", 
+        "color": "amber",
+        "action": "erase" 
+      },
+      "center": { "label": "", "value": "", "color": "white" },
+      "right":  { 
+        "lsk": "LSK6R", 
+        "label": "TMPY", 
+        "value": "INSERT*", 
+        "color": "amber",
+        "action": "insert" 
+      }
+    }
+  ],
+  "scratchpad": "",
+  "text": "  FROM TMPY        3333 <->\n          TIME    SPD/ALT\nKPHL09L  -----   ---/  36\n       BRG201°       14NM\nOOD      ----- ---/------\n       TRK200°        8NM\nTEBEEΔ   ----- ---/------\n                     18NM\nHAYDO    ----- ---/------\n                     52NM\nTRPOD    ----- ---/------\n  TMPY               TMPY\n←ERASE            INSERT*\n"
+}

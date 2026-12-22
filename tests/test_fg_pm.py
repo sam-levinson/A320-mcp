@@ -946,6 +946,196 @@ async def test_screenshot_bad_canvas_index(mock):
     await expect_tool_error(fg_pm.FG.screenshot(999), "no canvas index 999")
 
 
+# ---------------------------------------------------------------------------
+# get_pfd_image / get_ecam_image
+# ---------------------------------------------------------------------------
+
+
+async def test_get_pfd_image_right(mock):
+    result = await fg_pm.get_pfd_image("right")
+    image, telemetry = result
+    assert isinstance(image, fg_pm.Image)
+    assert image.data == PNG_1PX
+    content = image.to_image_content()
+    assert content.type == "image"
+    assert content.mime_type == "image/png"
+    assert mock.last_canvasindex == "12"  # PFD1 = FO
+    assert telemetry["side"] == "right"
+    p = telemetry["pfd"]
+    assert p["ias_kt"] == 0.0
+    assert p["heading_deg"] == 280.0
+    assert p["autopilot"] == {"ap1": False, "ap2": False, "athr": False}
+    assert p["baro"]["inHg"] == 29.92
+    assert p["baro"]["hPa"] == 1013
+    assert p["baro"]["std"] is False
+    assert p["baro"]["unit"] == "hPa"
+
+
+async def test_get_pfd_image_left(mock):
+    result = await fg_pm.get_pfd_image(side="left")
+    image, telemetry = result
+    assert mock.last_canvasindex == "11"  # PFD0 = Captain
+    assert telemetry["side"] == "left"
+    assert telemetry["pfd"]["altitude_ft"] == 40.0
+
+
+async def test_get_ecam_image_upper_default(mock):
+    result = await fg_pm.get_ecam_image()
+    image, telemetry = result
+    assert isinstance(image, fg_pm.Image)
+    assert mock.last_canvasindex == "13"  # upperECAM = E/WD
+    assert telemetry["display"] == "upper"
+    e = telemetry["ecam"]
+    assert e["master_warning"] is False
+    assert e["master_caution"] is False
+    assert e["fuel_total_lbs"] == 8500
+
+
+async def test_get_ecam_image_lower(mock):
+    result = await fg_pm.get_ecam_image("lower")
+    image, telemetry = result
+    assert mock.last_canvasindex == "5"  # lowerECAM = SD
+    assert telemetry["display"] == "lower"
+
+
+async def test_get_pfd_ecam_image_errors(mock):
+    await expect_tool_error(
+        fg_pm.get_pfd_image("center"), 'side must be "left" or "right"'
+    )
+    await expect_tool_error(
+        fg_pm.get_ecam_image("middle"), 'display must be "upper" or "lower"'
+    )
+
+
+async def test_get_ecam_image_warning_anchors(mock):
+    mock.set_prop("/ECAM/warnings/master-caution-light", True)
+    mock.set_prop("/consumables/fuel/tank[2]/level-lbs", None)
+    result = await fg_pm.get_ecam_image("upper")
+    telemetry = result[1]
+    assert telemetry["ecam"]["master_caution"] is True
+    assert telemetry["ecam"]["master_warning"] is False
+    assert telemetry["ecam"]["fuel_total_lbs"] == 8000  # center tank missing
+
+
+# ---------------------------------------------------------------------------
+# wait_for_state
+# ---------------------------------------------------------------------------
+
+
+async def test_wait_for_state_met_immediately(mock):
+    r = await fg_pm.wait_for_state(
+        conditions=[
+            "/instrumentation/airspeed-indicator/indicated-speed-kt >= 0"
+        ],
+        timeout_s=5,
+    )
+    assert r["met"] is True
+    assert r["elapsed_s"] < 2
+    assert r["paused"] is False
+    assert r["match"] == "all"
+    c = r["conditions"][0]
+    assert c["met"] is True
+    assert c["actual"] == 0.0
+    assert c["value"] == 0.0
+
+
+async def test_wait_for_state_met_after_delay(mock):
+    mock.set_prop("/engines/engine[1]/n1", 5.0)
+
+    async def spool_up():
+        await asyncio.sleep(0.3)
+        mock.set_prop("/engines/engine[1]/n1", 25.0)
+
+    task = asyncio.create_task(spool_up())
+    r = await fg_pm.wait_for_state(
+        conditions=["/engines/engine[1]/n1 >= 19"],
+        timeout_s=10,
+    )
+    await task
+    assert r["met"] is True
+    assert r["elapsed_s"] >= 0.25  # at least one poll cycle
+    assert r["conditions"][0]["actual"] == 25.0
+
+
+async def test_wait_for_state_timeout(mock):
+    r = await fg_pm.wait_for_state(
+        conditions=[
+            "/instrumentation/airspeed-indicator/indicated-speed-kt > 10000"
+        ],
+        timeout_s=1,
+    )
+    assert r["met"] is False
+    assert r["elapsed_s"] >= 1.0
+    assert r["conditions"][0]["met"] is False
+    assert r["conditions"][0]["actual"] == 0.0
+
+
+async def test_wait_for_state_match_any_and_all(mock):
+    mock.set_prop("/engines/engine[0]/n1", 5.0)
+    mock.set_prop("/engines/engine[1]/n2", 70.0)
+    conditions = [
+        "/engines/engine[0]/n1 >= 19",  # unmet
+        "/engines/engine[1]/n2 > 50",  # met
+    ]
+    r_any = await fg_pm.wait_for_state(
+        conditions=conditions, match="any", timeout_s=1
+    )
+    assert r_any["met"] is True
+    r_all = await fg_pm.wait_for_state(
+        conditions=conditions, match="all", timeout_s=1
+    )
+    assert r_all["met"] is False
+
+
+async def test_wait_for_state_bool_conditions(mock):
+    r = await fg_pm.wait_for_state(
+        conditions=["/gear/gear[0]/wow == true"], timeout_s=2
+    )
+    assert r["met"] is True
+    r = await fg_pm.wait_for_state(
+        conditions=["/gear/gear[0]/wow == false"], timeout_s=1
+    )
+    assert r["met"] is False
+
+
+async def test_wait_for_state_paused_flag(mock):
+    mock.set_prop("/sim/freeze/master", True)
+    r = await fg_pm.wait_for_state(
+        conditions=["/gear/gear[0]/wow == true"], timeout_s=1
+    )
+    assert r["paused"] is True
+    assert r["met"] is True
+
+
+async def test_wait_for_state_errors(mock):
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=[]), "at least one condition"
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=["nonsense"]), "does not parse"
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=["/no/such/property >= 1"]),
+        "property not found",
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(conditions=["/it-autoflight/text/lat == 1"]),
+        "not numeric or boolean",
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(
+            conditions=["/gear/gear[0]/wow == true"] * 9
+        ),
+        "at most 8",
+    )
+    await expect_tool_error(
+        fg_pm.wait_for_state(
+            conditions=["/gear/gear[0]/wow == true"], match="majority"
+        ),
+        'match must be "all" or "any"',
+    )
+
+
 async def test_route_telemetry_tolerates_missing_route(mock):
     for p in (
         "/autopilot/route-manager/wp[0]/id",
@@ -966,6 +1156,380 @@ async def test_route_telemetry_tolerates_missing_route(mock):
     assert route["to_waypoint"]["id"] is None
     assert route["to_waypoint"]["distance_nm"] is None
     assert route["next_waypoint"]["id"] is None
+
+
+# ---------------------------------------------------------------------------
+# get_mcdu_text
+# ---------------------------------------------------------------------------
+
+
+async def test_get_mcdu_text_init_page(mock):
+    r = await fg_pm.get_mcdu_text(side="left")
+    assert r["title"] == "INIT"
+    assert r["flight_number"] is None
+    assert r["page"] is None
+    assert r["page_total"] is None
+    assert r["arrows"] == {
+        "left": True, "right": True, "up": False, "down": False,
+    }
+    assert "temporary" not in r
+    assert r["scratchpad"] == ""
+    lines = r["lines"]
+    assert [line["index"] for line in lines] == [1, 2, 3, 4, 5, 6]
+    assert lines[0]["left"] == {
+        "lsk": "LSK1L", "label": "CO RTE", "value": "NONE", "color": "cyan",
+    }
+    assert lines[0]["right"]["value"] == "KPHL/KRDU"
+    assert lines[0]["right"]["color"] == "cyan"
+    assert lines[2]["right"]["value"] == "IRS INIT"
+    # Row 4 left is empty (the blank line Bob verified by eye)
+    assert lines[3]["left"] == {
+        "lsk": "LSK4L", "label": "", "value": "", "color": None,
+    }
+    assert lines[3]["right"]["value"] == "WIND"
+    assert lines[5]["left"]["value"] == "FL340/-49°"
+    assert all("center" not in line for line in lines)
+    # 14 x 24 text block
+    text = r["text"].split("\n")
+    assert len(text) == 14
+    assert all(len(line) == 24 for line in text)
+    assert text[0].strip() == "INIT" or "INIT" in text[0]  # centered, tabs at right
+    assert text[0].rstrip().endswith("<->")
+    assert text[1].startswith("CO RTE")
+    assert text[2].startswith("NONE")
+    assert text[7].strip() == ""  # row 4 label line is blank
+    assert "WIND" in text[8]
+    assert text[13].strip() == ""
+
+
+async def test_get_mcdu_text_menu_page_right_side(mock):
+    r = await fg_pm.get_mcdu_text()  # default side: right (MCDU2)
+    assert r["title"] == "MCDU MENU"
+    assert r["arrows"] == {
+        "left": False, "right": False, "up": False, "down": False,
+    }
+    # Leading spaces are the authentic submenu-prompt indentation
+    assert r["lines"][0]["left"]["value"].strip() == "FMGC"
+    assert r["lines"][1]["left"]["value"].strip() == "ATSU"
+    assert r["lines"][2]["left"]["value"].strip() == "AIDS"
+    assert r["lines"][3]["left"]["value"].strip() == "CFDS"
+
+
+async def test_get_mcdu_text_glyphs_and_placeholders(mock):
+    # A PERF-TO-like page: composed center line, placeholder brackets
+    # with stroke-drawn children, revision star, submenu arrows.
+    elements = [
+        {"id": "Simple_Title", "t": "TAKE OFF", "vis": 1, "fill": "rgb(255,255,255)", "x": 517.0, "y": 44.0},
+        {"id": "Simple_L1S", "t": "V1", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 109.0},
+        {"id": "PERFTO_V1", "vis": 1, "x": 75.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[9]/group[1]"},
+        {"id": "rect4343", "vis": 1, "x": 948.7, "y": 166.0, "fill": "none",
+         "stroke": "rgb(187,97,0)",
+         "path": "/canvas/by-index/texture[18]/group/group[9]/group[1]/path"},
+        {"id": "Simple_C1S", "t": "FLP RETR", "vis": 1, "fill": "rgb(255,255,255)", "x": 516.0, "y": 109.0},
+        {"id": "PERFTO_F", "t": "F", "vis": 1, "fill": "#ffffff", "x": 408.0, "y": 173.0},
+        {"id": "PERFTO_FE", "t": "=", "vis": 1, "fill": "#ffffff", "x": 445.0, "y": 173.0},
+        {"id": "Simple_C1", "t": "146", "vis": 1, "fill": "rgb(13,192,75)", "x": 517.0, "y": 173.0},
+        {"id": "Simple_R2S", "t": "TO SHIFT ", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 227.0},
+        {"id": "Simple_R2", "t": "[M][ ]  ", "vis": 1, "fill": "rgb(22,153,182)", "x": 914.0, "y": 278.0},
+        {"id": "PERFTO_TOSHIFT", "vis": 1, "x": 988.0, "y": 284.0},
+        {"id": "Simple_L6S", "t": "UPLINK", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 700.0},
+        {"id": "Simple_L6", "t": " TO DATA", "vis": 1, "fill": "rgb(255,255,255)", "x": 111.0, "y": 758.0},
+        {"id": "Simple_L6_Arrow", "vis": 1, "x": 33.0, "y": 758.0},
+        {"id": "Simple_R6S", "t": "NEXT", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 700.0},
+        {"id": "Simple_R6", "t": "PHASE ", "vis": 1, "fill": "rgb(255,255,255)", "x": 914.0, "y": 758.0},
+        {"id": "Simple_R6_Arrow", "vis": 1, "x": 991.0, "y": 758.0},
+        {"id": "Scratchpad", "t": "AOC ACT F-PLN UPLINK", "vis": 1,
+         "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+    ]
+    mock.seed_mcdu_mirror("left", elements)
+    r = await fg_pm.get_mcdu_text("left")
+    assert r["title"] == "TAKE OFF"
+    # Placeholder bracket synthesis with amber from the rect strokes
+    l1l = r["lines"][0]["left"]
+    assert l1l["label"] == "V1"
+    assert l1l["value"] == "[ ]"
+    assert l1l["entry_box"] is True
+    assert l1l["color"] == "amber"
+    # Composed center line: three text elements join into "F=146"
+    center = r["lines"][0]["center"]
+    assert center["label"] == "FLP RETR"
+    assert center["value"] == "F=146"
+    assert center["color"] == "green"  # rightmost element (146) colors it
+    # Revision star appended to the TO SHIFT field
+    l2r = r["lines"][1]["right"]
+    assert l2r["label"] == "TO SHIFT"
+    assert l2r["value"] == "[M][ ]*"
+    assert l2r["rev_active"] is True
+    # Submenu arrows with FCOM "page" semantics
+    l6l = r["lines"][5]["left"]
+    assert l6l["value"] == "<TO DATA"
+    assert l6l["action"] == "page"
+    l6r = r["lines"][5]["right"]
+    assert l6r["value"] == "PHASE>"
+    assert l6r["action"] == "page"
+    assert r["scratchpad"] == "AOC ACT F-PLN UPLINK"
+    # No raw element ids leak into the text block
+    assert "PERFTO" not in r["text"]
+    assert "Simple" not in r["text"]
+
+
+async def test_get_mcdu_text_tmpy_and_overfly(mock):
+    elements = [
+        {"id": "FPLN_FROM", "t": "FROM", "vis": 1, "fill": "#ffffff", "x": 176.0, "y": 48.0},
+        {"id": "FPLN_TMPY", "t": "TMPY", "vis": 1, "fill": "#ffff00", "x": 348.0, "y": 55.0},
+        {"id": "FPLN_Callsign", "t": "3333", "vis": 1, "fill": "#ffffff", "x": 744.0, "y": 47.0},
+        {"id": "ArrowLeft", "vis": 1, "x": 936.0, "y": 47.0},
+        {"id": "ArrowRight", "vis": 1, "x": 975.0, "y": 47.0},
+        {"id": "Simple_L3", "t": "TEBEE@", "vis": 1, "fill": "rgb(237,237,0)", "x": 111.0, "y": 397.0},
+        {"id": "Simple_C3S", "t": "TRK200°", "vis": 1, "fill": "rgb(255,255,255)", "x": 516.0, "y": 345.0},
+        {"id": "text3627", "t": "TMPY", "vis": 1, "fill": "#bb6100", "x": 142.0, "y": 700.0},
+        {"id": "text3623", "t": "ERASE", "vis": 1, "fill": "#bb6100", "x": 180.0, "y": 758.0},
+        {"id": "text3729", "t": "TMPY", "vis": 1, "fill": "#bb6100", "x": 882.0, "y": 700.0},
+        {"id": "text3725", "t": "INSERT", "vis": 1, "fill": "#bb6100", "x": 821.0, "y": 758.0},
+        {"id": "FPLN_TMPY_group", "vis": 1, "x": 514.0, "y": 402.0},
+        {"id": "Scratchpad", "vis": 1, "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+    ]
+    mock.seed_mcdu_mirror("left", elements)
+    r = await fg_pm.get_mcdu_text("left")
+    assert r["temporary"] is True
+    assert r["title"] == "FROM TMPY"
+    assert r["flight_number"] == "3333"
+    assert r["arrows"]["left"] is True
+    assert r["arrows"]["right"] is True
+    # The @ character is the font-mapped overfly triangle
+    l3 = r["lines"][2]["left"]
+    assert l3["value"] == "TEBEEΔ"
+    assert l3["waypoint"] == {"ident": "TEBEE", "overfly": True}
+    assert l3["color"] == "yellow"
+    # TMPY revision prompts (unnamed glyphs, synthesized by state)
+    l6l = r["lines"][5]["left"]
+    assert l6l["value"] == "←ERASE"
+    assert l6l["action"] == "erase"
+    assert l6l["label"] == "TMPY"
+    l6r = r["lines"][5]["right"]
+    assert l6r["value"] == "INSERT*"
+    assert l6r["action"] == "insert"
+    assert "←ERASE" in r["text"]
+    assert "INSERT*" in r["text"]
+    assert "FROM TMPY" in r["text"].split("\n")[0]  # centered title line
+
+
+async def test_get_mcdu_text_entry_box_composition(mock):
+    # The unfilled INIT pattern (live-verified 2026-12-16): named
+    # PAGE_Field groups with stroke-drawn rect children. FROM/TO has a
+    # parent group with origin/destination sub-clusters flanking the
+    # slash text; the assembler must dedup ancestors and interleave.
+    elements = [
+        {"id": "Simple_Title", "t": "INIT", "vis": 1, "fill": "rgb(255,255,255)", "x": 517.0, "y": 44.0},
+        {"id": "Simple_L1S", "t": "CO RTE", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 109.0},
+        {"id": "INITA_CoRoute", "vis": 1, "x": 213.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[3]"},
+        {"id": "rect4302", "vis": 1, "x": 870.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[3]/path"},
+        {"id": "Simple_R1S", "t": "FROM/TO", "vis": 1, "fill": "rgb(255,255,255)", "x": 932.0, "y": 109.0},
+        {"id": "Simple_R1", "t": "/", "vis": 1, "fill": "#bb6100", "x": 914.0, "y": 160.0},
+        {"id": "INITA_FromTo", "vis": 1, "x": 821.0, "y": 160.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]"},
+        {"id": "g4310", "vis": 1, "x": 713.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group[1]"},
+        {"id": "rect4312", "vis": 1, "x": 988.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group[1]/path"},
+        {"id": "g4304", "vis": 1, "x": 929.0, "y": 166.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group"},
+        {"id": "rect4288", "vis": 1, "x": 988.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[2]/group/path"},
+        {"id": "Simple_L3S", "t": "FLT NBR", "vis": 1, "fill": "rgb(255,255,255)", "x": 93.0, "y": 345.0},
+        {"id": "INITA_FltNbr", "vis": 1, "x": 174.0, "y": 403.0,
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[4]"},
+        {"id": "rect4375", "vis": 1, "x": 988.0, "y": 166.0, "fill": "none",
+         "stroke": "#bb6100",
+         "path": "/canvas/by-index/texture[18]/group/group[4]/group[4]/path"},
+        {"id": "Scratchpad", "t": "GPS PRIMARY", "vis": 1,
+         "fill": "rgb(255,255,255)", "x": 213.0, "y": 821.0},
+    ]
+    mock.seed_mcdu_mirror("left", elements)
+    r = await fg_pm.get_mcdu_text("left")
+    # Single box field (CO RTE): plain placeholder, amber from strokes
+    l1l = r["lines"][0]["left"]
+    assert l1l["value"] == "[ ]"
+    assert l1l["entry_box"] is True
+    assert l1l["color"] == "amber"
+    # FROM/TO: slash text interleaved between the two box clusters
+    # (ancestor groups deduped -- exactly two boxes plus the slash)
+    l1r = r["lines"][0]["right"]
+    assert l1r["value"] == "[ ]/[ ]"
+    assert l1r["entry_box"] is True
+    assert l1r["color"] == "amber"
+    # FLT NBR: another single box
+    l3l = r["lines"][2]["left"]
+    assert l3l["value"] == "[ ]"
+    assert l3l["entry_box"] is True
+    assert "[ ]/[ ]" in r["text"]
+
+
+async def test_get_mcdu_text_errors(mock):
+    await expect_tool_error(
+        fg_pm.get_mcdu_text("center"), 'side must be "left" or "right"'
+    )
+    # Walk died mid-way: the mirror status never reached "done"
+    mock.set_prop("/pm/mcdu/readback/left/status", "walking")
+    await expect_tool_error(
+        fg_pm.get_mcdu_text("left"), "did not complete"
+    )
+    # Canvas present but empty
+    mock.seed_mcdu_mirror("right", [])
+    await expect_tool_error(fg_pm.get_mcdu_text("right"), "no MCDU elements")
+    # Mirror missing entirely (walk never ran)
+    for k in [k for k in mock._props if k.startswith("/pm/mcdu/readback/left/")]:
+        del mock._props[k]
+    await expect_tool_error(fg_pm.get_mcdu_text("left"), "mirror is missing")
+
+
+# ---------------------------------------------------------------------------
+# press_mcdu_keys
+# ---------------------------------------------------------------------------
+
+
+async def test_press_mcdu_keys_expansion_and_routing(mock):
+    r = await fg_pm.press_mcdu_keys(
+        keys=["INIT", "KPHL/KRDU", "LSK1R", "138", "LSK1L"],
+        side="left",
+        inter_key_ms=0,
+        settle_ms=0,
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("pagebutton", "init", 0),
+        ("button", "K", 0), ("button", "P", 0), ("button", "H", 0),
+        ("button", "L", 0), ("button", "SLASH", 0), ("button", "K", 0),
+        ("button", "R", 0), ("button", "D", 0), ("button", "U", 0),
+        ("rskbutton", "1", 0),
+        ("button", "1", 0), ("button", "3", 0), ("button", "8", 0),
+        ("lskbutton", "1", 0),
+    ]
+    # Canonical names echoed; text expanded character by character
+    assert r["pressed"] == [
+        "INIT", "K", "P", "H", "L", "/", "K", "R", "D", "U",
+        "LSK1R", "1", "3", "8", "LSK1L",
+    ]
+    # The settled screen comes back in the get_mcdu_text format
+    assert r["title"] == "INIT"
+    assert r["lines"][0]["left"]["label"] == "CO RTE"
+
+
+async def test_press_mcdu_keys_special_characters(mock):
+    r = await fg_pm.press_mcdu_keys(
+        keys=["fl340/-49"], side="left", inter_key_ms=0, settle_ms=0
+    )
+    # Lowercase upper-cased; '-' becomes PLUSMINUS; '/' becomes SLASH
+    assert [arg for _, arg, _ in mock.mcdu_keys_pressed] == [
+        "F", "L", "3", "4", "0", "SLASH", "PLUSMINUS", "4", "9",
+    ]
+    assert r["pressed"] == [
+        "F", "L", "3", "4", "0", "/", "PLUS_MINUS", "4", "9",
+    ]
+
+
+async def test_press_mcdu_keys_clr_and_ovfy(mock):
+    await fg_pm.press_mcdu_keys(
+        keys=["OVFY", "CLR", "CLR_ALL", "SP"],
+        side="left",
+        inter_key_ms=0,
+        settle_ms=0,
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("button", "OVFY", 0),
+        ("button", "CLR", 0),
+        ("button", "LONGCLR", 0),
+        ("button", "SP", 0),
+    ]
+
+
+async def test_press_mcdu_keys_slew_and_right_side(mock):
+    await fg_pm.press_mcdu_keys(
+        keys=["PREV_PAGE", "NEXT_PAGE", "UP", "DOWN", "F-PLN"],
+        side="right",
+        inter_key_ms=0,
+        settle_ms=0,
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("arrowbutton", "left", 1),
+        ("arrowbutton", "right", 1),
+        ("arrowbutton", "up", 1),
+        ("arrowbutton", "down", 1),
+        ("pagebutton", "f-pln", 1),
+    ]
+
+
+async def test_press_mcdu_keys_menu_page_guard(mock):
+    mock.set_prop("/MCDU[1]/page", "MCDU")
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["INIT"], side="right"),
+        "MENU page",
+    )
+    assert mock.mcdu_keys_pressed == []  # nothing pressed on refusal
+    # LSK-first sequences proceed (LSK1L selects a system off the menu)
+    r = await fg_pm.press_mcdu_keys(
+        keys=["LSK1L", "INIT"], side="right", inter_key_ms=0, settle_ms=0
+    )
+    assert ("lskbutton", "1", 1) in mock.mcdu_keys_pressed
+    assert r["title"] == "MCDU MENU"  # seeded right-unit fixture
+    assert r["pressed"][0] == "LSK1L"
+
+
+async def test_press_mcdu_keys_guards(mock):
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=[]), "at least one key"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["LSK7L"]), "looks like a key name"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["CLR_ALL2"]), "looks like a key name"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["PREV_PAGES"]), "looks like a key name"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["138°"]), "no key for"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["X" * 23], side="left"), "scratchpad"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["A"] * 65, side="left"), "maximum is 64"
+    )
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=["INIT"], side="center"),
+        'side must be "left" or "right"',
+    )
+    # Validation errors press nothing
+    assert mock.mcdu_keys_pressed == []
+
+
+async def test_press_mcdu_keys_sequence_cap(mock):
+    # Ten legal 22-char items expand past the 200-press sequence cap
+    long_items = ["ABCDEFGHIJKLMNOPQRSTUV"] * 10
+    await expect_tool_error(
+        fg_pm.press_mcdu_keys(keys=long_items, side="left"),
+        "200",
+    )
+    assert mock.mcdu_keys_pressed == []
+
+
+async def test_press_mcdu_keys_split_string_workaround(mock):
+    # Typing literal text that collides with a canonical key name:
+    # split it so each part is text, not a key
+    await fg_pm.press_mcdu_keys(
+        keys=["PE", "RF"], side="left", inter_key_ms=0, settle_ms=0
+    )
+    assert mock.mcdu_keys_pressed == [
+        ("button", "P", 0), ("button", "E", 0),
+        ("button", "R", 0), ("button", "F", 0),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1145,7 +1709,34 @@ TESTS = [
     test_get_nd_image_serializes_to_image_and_text_blocks,
     test_get_nd_image_invalid_side,
     test_screenshot_bad_canvas_index,
+    test_get_pfd_image_right,
+    test_get_pfd_image_left,
+    test_get_ecam_image_upper_default,
+    test_get_ecam_image_lower,
+    test_get_pfd_ecam_image_errors,
+    test_get_ecam_image_warning_anchors,
+    test_wait_for_state_met_immediately,
+    test_wait_for_state_met_after_delay,
+    test_wait_for_state_timeout,
+    test_wait_for_state_match_any_and_all,
+    test_wait_for_state_bool_conditions,
+    test_wait_for_state_paused_flag,
+    test_wait_for_state_errors,
     test_route_telemetry_tolerates_missing_route,
+    test_get_mcdu_text_init_page,
+    test_get_mcdu_text_menu_page_right_side,
+    test_get_mcdu_text_glyphs_and_placeholders,
+    test_get_mcdu_text_tmpy_and_overfly,
+    test_get_mcdu_text_entry_box_composition,
+    test_get_mcdu_text_errors,
+    test_press_mcdu_keys_expansion_and_routing,
+    test_press_mcdu_keys_special_characters,
+    test_press_mcdu_keys_clr_and_ovfy,
+    test_press_mcdu_keys_slew_and_right_side,
+    test_press_mcdu_keys_menu_page_guard,
+    test_press_mcdu_keys_guards,
+    test_press_mcdu_keys_sequence_cap,
+    test_press_mcdu_keys_split_string_workaround,
     test_set_vertical_mode_open_descent,
     test_set_vertical_mode_open_climb,
     test_set_vertical_mode_managed_descent,

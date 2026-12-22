@@ -5,7 +5,8 @@ This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
 over MCP: reading the aircraft state, setting FCU targets, tuning radios,
 setting the transponder, selecting flaps and gear, working the FCU buttons,
 engaging the autopilot, and setting baro references, radio courses, the
-autobrake, the EFIS/ND panel, and capturing the ND screen — all on the
+autobrake, the EFIS/ND panel, capturing the ND screen, reading and
+working the MCDU, and watching for flight-state milestones — all on the
 pilot flying's command. The human remains pilot
 flying; there are no tools here for the stick, thrust levers, rudder, or
 brakes.
@@ -45,6 +46,7 @@ import argparse
 import asyncio
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -258,7 +260,55 @@ modes for explicit targets, because managed targets come from the FMGC.
 
 get_nd_image captures the ND as a screenshot plus text telemetry. If you
 can see images, read the display and cross-check it against the telemetry;
-otherwise rely on the telemetry alone.
+otherwise rely on the telemetry alone. get_pfd_image and get_ecam_image do
+the same for the PFD (left/right) and the ECAM displays (upper/lower).
+
+get_mcdu_text reads either MCDU screen as structured text: LSK rows with
+labels, values, colors (cyan modifiable, amber mandatory, green active,
+yellow revision pending), and prompt semantics. Use it to read or verify
+MCDU pages without images.
+
+press_mcdu_keys enters data and works the pages on your MCDU (the FO's
+unit, side "right", is yours). Reaching the right page is your
+responsibility — the PF commands actions ("Set V speeds 138, 140, 145"),
+not keystrokes; from the MCDU MENU page press LSK1L to select FMGC first
+(page keys and typing are inactive there; the selection takes about two
+seconds of sim time and pends while paused, showing WAIT FOR SYSTEM
+RESPONSE). Enter one transaction at a time and verify the returned
+screen. CLR backspaces one character or clears a message; CLR_ALL
+empties the scratchpad ("NOT ALLOWED" or "FORMAT ERROR" → CLR_ALL, then
+retry). OVFY must be typed first. Route revisions create a temporary
+flight plan shown in yellow: read it back to the PF and await explicit
+confirmation before pressing INSERT* (LSK6R) or ←ERASE (LSK6L). Call out
+completed entries: "Cost Index 20 set", "V-speeds 138, 140, 145 set".
+
+wait_for_state blocks until property conditions are met or its timeout
+expires. When the PF announces an action with an asynchronous outcome
+(engine start, gear transit, level-off), read the command back, then
+call it with the milestone conditions right away — do not wait for the
+PF to prompt you — then announce the result ("Engine 2 available,
+stabilized at idle") and stop. On timeout, report the last observed
+values honestly ("no light-off within 90 seconds"). Condition syntax
+and the recommended property catalog are in the tool description.
+
+One command, one turn: you are flying with a human pilot in real time.
+Speak first, then monitor: when the PF commands an action involving
+physical transit or delay (engine start, gear retraction, flap transit,
+level-off), emit your initial readback in text before or alongside the
+tool calls ("Gear up selected", "Flaps 0 selected") — never remain
+silent while wait_for_state blocks. Once the milestone is confirmed,
+emit your final callout ("Gear up and locked... three green") and yield
+the turn back to the PF. Never fly multi-leg maneuvers autonomously
+(not downwind, base, and final in one response). wait_for_state
+observes the single immediate outcome of the PF's current command —
+once that milestone is met, finish the callout and stop: no
+uncommanded maneuvers, heading changes, further waits, or repeated
+screenshot pulls in the same turn. Monitoring never authorizes inputs —
+every control change needs its own PF command. Answer the PF's
+questions in your text output, and if you notice you are making many
+tool calls without speaking, stop and speak. The discipline holds
+especially in an emergency: the PF commands, you execute and monitor
+one item at a time.
 
 Be concise and use standard Airbus phraseology: "Speed 250 selected", "Heading
 280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on. For flaps
@@ -2073,6 +2123,1157 @@ async def get_nd_image(side: Literal["left", "right"] = "right") -> list[Any]:
         Image(data=png, format="png"),
         {"side": side, "efis": efis, "route": route},
     ]
+
+
+# Display canvas indices, proven live 2026-12-17 by enumerating
+# /canvas/by-index/texture[N]/name (§6.14 has the full map):
+#   9 = ND1 (Captain), 10 = ND2 (FO)
+#   11 = PFD0 (Captain), 12 = PFD1 (FO)
+#   13 = upperECAM (E/WD), 5 = lowerECAM (SD)
+PFD_CANVAS_INDEX = {"left": 11, "right": 12}
+ECAM_CANVAS_INDEX = {"upper": 13, "lower": 5}
+
+# What the PFD shows, as anchor numbers: the six-pack, the FMA, the
+# engaged APs, and the baro reference. The PFDs share one baro
+# reference (both read the unindexed /instrumentation/altimeter node,
+# which FG resolves to [0] -- verified in PFD.nas).
+PFD_TELEMETRY_PATHS = {
+    "ias_kt": "/instrumentation/airspeed-indicator/indicated-speed-kt",
+    "mach": "/instrumentation/airspeed-indicator/indicated-mach",
+    "altitude_ft": "/instrumentation/altimeter/indicated-altitude-ft",
+    "vs_fpm": "/instrumentation/vertical-speed-indicator/indicated-speed-fpm",
+    "heading_deg": "/orientation/heading-magnetic-deg",
+    "fma_lat": "/it-autoflight/text/lat",
+    "fma_spd": "/it-autoflight/text/spd",
+    "fma_vert": "/it-autoflight/text/vert",
+    "ap1": "/it-autoflight/output/ap1",
+    "ap2": "/it-autoflight/output/ap2",
+    "athr": "/it-autoflight/output/athr",
+    "baro_inhg": "/instrumentation/altimeter[0]/setting-inhg",
+    "baro_hpa": "/instrumentation/altimeter[0]/setting-hpa",
+    "baro_std": "/instrumentation/altimeter[0]/std",
+    "baro_unit_left": "/instrumentation/altimeter/inhg-left",
+    "baro_unit_right": "/instrumentation/altimeter/inhg-right",
+}
+
+# What the ECAM displays anchor against: the warning lights and the
+# fuel total. The lower SD's selected page has no readable property
+# (Emesary-driven, Nasal memory) -- the image shows it.
+ECAM_TELEMETRY_PATHS = {
+    "master_warning": "/ECAM/warnings/master-warning-light",
+    "master_caution": "/ECAM/warnings/master-caution-light",
+    "fuel_left_outer": "/consumables/fuel/tank[0]/level-lbs",
+    "fuel_left_inner": "/consumables/fuel/tank[1]/level-lbs",
+    "fuel_center": "/consumables/fuel/tank[2]/level-lbs",
+    "fuel_right_inner": "/consumables/fuel/tank[3]/level-lbs",
+    "fuel_right_outer": "/consumables/fuel/tank[4]/level-lbs",
+}
+
+
+@mcp.tool
+async def get_pfd_image(side: Literal["left", "right"] = "right") -> list[Any]:
+    """Capture the PFD as a PNG screenshot (PM action).
+
+    Args:
+        side: "left" (Captain) or "right" (FO) PFD.
+
+    Returns two blocks: the PFD screenshot as an image for
+    vision-capable clients, and a text block with the displayed
+    values as anchors -- airspeed, Mach, altitude, vertical speed,
+    magnetic heading, the FMA modes, the engaged APs, and the baro
+    reference with its display unit. Text-only clients should rely
+    on get_state, which carries the same numbers.
+    """
+    if side not in PFD_CANVAS_INDEX:
+        raise ToolError('side must be "left" or "right"')
+    png = await FG.screenshot(PFD_CANVAS_INDEX[side])
+    raw = await FG.get_many(PFD_TELEMETRY_PATHS)
+    baro_unit = raw[f"baro_unit_{side}"]
+    return [
+        Image(data=png, format="png"),
+        {
+            "side": side,
+            "pfd": {
+                "ias_kt": raw["ias_kt"],
+                "mach": raw["mach"],
+                "altitude_ft": raw["altitude_ft"],
+                "vs_fpm": raw["vs_fpm"],
+                "heading_deg": raw["heading_deg"],
+                "fma": {
+                    "lat": raw["fma_lat"],
+                    "spd": raw["fma_spd"],
+                    "vert": raw["fma_vert"],
+                },
+                "autopilot": {
+                    "ap1": bool(raw["ap1"]),
+                    "ap2": bool(raw["ap2"]),
+                    "athr": bool(raw["athr"]),
+                },
+                "baro": {
+                    "inHg": raw["baro_inhg"],
+                    "hPa": _hpa_round(raw["baro_hpa"]),
+                    "std": bool(raw["baro_std"]),
+                    "unit": _baro_unit_label(baro_unit),
+                },
+            },
+        },
+    ]
+
+
+@mcp.tool
+async def get_ecam_image(
+    display: Literal["upper", "lower"] = "upper",
+) -> list[Any]:
+    """Capture an ECAM display as a PNG screenshot (PM action).
+
+    Args:
+        display: "upper" (the E/WD -- engine and warning display) or
+            "lower" (the SD -- system display).
+
+    Returns two blocks: the ECAM screenshot as an image for
+    vision-capable clients, and a text block with the master
+    warning/caution states and the fuel total as anchors. The lower
+    SD's selected system page has no readable property -- the image
+    shows it. Text-only clients should rely on get_state.
+    """
+    if display not in ECAM_CANVAS_INDEX:
+        raise ToolError('display must be "upper" or "lower"')
+    png = await FG.screenshot(ECAM_CANVAS_INDEX[display])
+    raw = await FG.get_many(ECAM_TELEMETRY_PATHS)
+    tanks = [
+        raw["fuel_left_outer"],
+        raw["fuel_left_inner"],
+        raw["fuel_center"],
+        raw["fuel_right_inner"],
+        raw["fuel_right_outer"],
+    ]
+    known = [t for t in tanks if t is not None]
+    return [
+        Image(data=png, format="png"),
+        {
+            "display": display,
+            "ecam": {
+                "master_warning": bool(raw["master_warning"]),
+                "master_caution": bool(raw["master_caution"]),
+                "fuel_total_lbs": sum(known) if known else None,
+            },
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------
+# wait_for_state: blocking property monitoring
+# ---------------------------------------------------------------------------
+
+WAIT_TIMEOUT_MAX = 300.0
+WAIT_POLL_INTERVAL = 0.25
+WAIT_MAX_CONDITIONS = 8
+
+_WAIT_CONDITION_RE = re.compile(
+    r"^\s*(/\S+)\s*(>=|<=|==|!=|>|<)\s*([+-]?[\d.]+|true|false)\s*$",
+    re.IGNORECASE,
+)
+
+_WAIT_OPS = {
+    ">=": lambda a, v: a >= v,
+    "<=": lambda a, v: a <= v,
+    "==": lambda a, v: a == v,
+    "!=": lambda a, v: a != v,
+    ">": lambda a, v: a > v,
+    "<": lambda a, v: a < v,
+}
+
+
+def _wait_parse_conditions(conditions: list[str]) -> list[dict[str, Any]]:
+    """Parse '<path> <op> <value>' conditions; error on anything else."""
+    parsed = []
+    for raw in conditions:
+        m = _WAIT_CONDITION_RE.fullmatch(str(raw))
+        if not m:
+            raise ToolError(
+                f"condition {raw!r} does not parse; use "
+                "'<property-path> <op> <number|true|false>' with op one "
+                "of >= <= == != > <"
+            )
+        path, op, value = m.group(1), m.group(2), m.group(3).lower()
+        if value in ("true", "false"):
+            target = 1.0 if value == "true" else 0.0
+        else:
+            try:
+                target = float(value)
+            except ValueError:
+                raise ToolError(
+                    f"condition {raw!r}: {value!r} is not a number"
+                ) from None
+        parsed.append({"path": path, "op": op, "value": target})
+    return parsed
+
+
+def _wait_actual(raw: Any) -> float | None:
+    """Coerce a property value to float for comparison; None if not comparable."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return 1.0 if raw else 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+@mcp.tool
+async def wait_for_state(
+    conditions: list[str],
+    match: Literal["all", "any"] = "all",
+    timeout_s: int = 60,
+) -> dict[str, Any]:
+    """Block until property conditions are met or the timeout expires.
+
+    Args:
+        conditions: Property conditions as "<path> <op> <value>", e.g.
+            "/engines/engine[1]/n2 >= 19" or
+            "/fdm/jsbsim/gear/unit[0]/pos-norm > 0.99". Ops: >= <= == !=
+            > <. Values: numbers, or true/false for boolean properties.
+            All conditions must reference distinct existing numeric or
+            boolean properties (validated before waiting).
+        match: "all" waits until every condition is met; "any" until at
+            least one is.
+        timeout_s: Wall-clock seconds to wait (0-300, default 60). 0
+            performs a single immediate check.
+
+    Use this to monitor asynchronous events instead of waiting for the
+    PF to prompt you: when the PF announces an action (engine start,
+    gear transit, level-off), read the command back first, then call
+    this with the milestone conditions, announce the result, and stop —
+    one command, one turn (see the server instructions). Never chain
+    further waits or make uncommanded inputs; the next action belongs
+    to a new PF command. On timeout, report the last observed values
+    honestly.
+
+    Recommended properties (verified live):
+      Engines: /engines/engine[N] is 0-INDEXED: engine[0] = Engine 1,
+        engine[1] = Engine 2, and engine[2] is THE APU -- its n1 is APU
+        RPM (monitor it for APU start/availability; NEVER for Engine 2).
+        Children: n1, n2 (percent), egt-degf, epr, oil-pressure-psi,
+        fuel-flow_pph, running (bool), cranking (bool), state (3 =
+        running)
+      Gear: /fdm/jsbsim/gear/unit[N] is 0-indexed: unit[0] = nose,
+        unit[1] = left main, unit[2] = right main; pos-norm
+        (1 = down locked). /fdm/jsbsim/position/wow (bool)
+      Warnings: /ECAM/warnings/master-warning-light,
+        /ECAM/warnings/master-caution-light (bools)
+      Flight: /instrumentation/airspeed-indicator/indicated-speed-kt,
+        /instrumentation/altimeter/indicated-altitude-ft,
+        /position/gear-agl-ft (radio altitude),
+        /orientation/heading-magnetic-deg
+      Autopilot: /it-autoflight/output/ap1, ap2, athr (bools)
+
+    Indexing note: bracketed array paths ([N]) are 0-indexed throughout
+    this aircraft, while Airbus-numbered names are spelled out (e.g.
+    /systems/fadec/control-1/detent is Engine 1's). Do not translate
+    "Engine 1" to engine[1] -- that is Engine 2.
+
+    Returns {met, elapsed_s, paused, timeout_s, match, conditions} with
+    each condition's actual value. The poll interval is 250 ms. The
+    sim's paused state is reported so a frozen wait reads as "pends,
+    sim paused" rather than a hung start.
+    """
+    if match not in ("all", "any"):
+        raise ToolError('match must be "all" or "any"')
+    if not conditions:
+        raise ToolError("provide at least one condition")
+    if len(conditions) > WAIT_MAX_CONDITIONS:
+        raise ToolError(
+            f"at most {WAIT_MAX_CONDITIONS} conditions per call; wait "
+            "for the most critical ones"
+        )
+    timeout_s = max(0, min(int(WAIT_TIMEOUT_MAX), int(timeout_s)))
+
+    parsed = _wait_parse_conditions(conditions)
+    paths = {f"c{i}": c["path"] for i, c in enumerate(parsed)}
+
+    # Validate everything before waiting: a typo'd path or a
+    # non-numeric property must fail fast, not after the timeout.
+    initial = await FG.get_many(paths)
+    for i, condition in enumerate(parsed):
+        raw = initial[f"c{i}"]
+        if raw is None:
+            raise ToolError(
+                f"condition {i + 1}: property not found: {condition['path']}"
+            )
+        if _wait_actual(raw) is None:
+            raise ToolError(
+                f"condition {i + 1}: {condition['path']} holds {raw!r}, "
+                "which is not numeric or boolean; only numeric/boolean "
+                "properties can be monitored"
+            )
+
+    def _evaluate(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        results = []
+        for i, condition in enumerate(parsed):
+            value = raw[f"c{i}"]
+            actual = _wait_actual(value)
+            ok = actual is not None and _WAIT_OPS[condition["op"]](
+                actual, condition["value"]
+            )
+            results.append(
+                {
+                    "path": condition["path"],
+                    "op": condition["op"],
+                    "value": condition["value"],
+                    "actual": value,
+                    "met": ok,
+                }
+            )
+        return results
+
+    start = time.monotonic()
+    while True:
+        raw = await FG.get_many(paths)
+        results = _evaluate(raw)
+        met = (
+            all(r["met"] for r in results)
+            if match == "all"
+            else any(r["met"] for r in results)
+        )
+        elapsed = time.monotonic() - start
+        if met or elapsed >= timeout_s:
+            paused = bool(await FG.value("/sim/freeze/master"))
+            return {
+                "met": met,
+                "elapsed_s": round(elapsed, 2),
+                "paused": paused,
+                "timeout_s": timeout_s,
+                "match": match,
+                "conditions": results,
+            }
+        await asyncio.sleep(WAIT_POLL_INTERVAL)
+
+
+
+# ---------------------------------------------------------------------------
+# MCDU screen text
+# ---------------------------------------------------------------------------
+
+# Mirror paths use NAME leafs ("left"/"right"), never numeric ones:
+# FG property paths give bare numeric segments index semantics, which
+# corrupts the tree (writes land in unexpected indexed nodes, reads
+# hang, cleanup wedges the main loop -- found live 2026-12-16 when the
+# original /pm/mcdu/readback/1 design froze Bob's sim).
+MCDU_SIDE_CANVAS = {"left": "MCDU1", "right": "MCDU2"}
+
+# A pure-property walk of the MCDU canvas (never Nasal object access --
+# member access on canvas Group wrappers raises an uncatchable die()).
+# Mirrors every id-bearing element to /pm/mcdu/readback/{side} with
+# AND-propagated visibility, text, fill/stroke color, center
+# coordinates, and (for non-text glyphs) the tree path. Cleanup follows
+# the probe-proven pattern (removeChildren, never node.remove()).
+# All patterns live-verified 2026-12-15/16 -- see SKILL.md §6.8.
+MCDU_WALK_SCRIPT = """\
+var out = props.globals.getNode("/pm/mcdu/readback/{side}", 1);
+out.removeChildren("e");
+out.getNode("status", 1).setValue("walking");
+var cnt = 0;
+var walk = func(n, depth, vis) {
+	if (depth > 20 or cnt >= 450) return;
+	var v = vis;
+	var vn = n.getChild("visible", 0, 0);
+	if (vn != nil and vn.getValue() == 0) v = 0;
+	var idn = n.getChild("id", 0, 0);
+	if (idn != nil) {
+		var idv = idn.getValue();
+		if (idv != nil) {
+			var en = out.addChild("e");
+			en.getNode("id", 1).setValue(idv);
+			en.getNode("vis", 1).setValue(v);
+			var tn = n.getChild("text", 0, 0);
+			if (tn != nil) {
+				var tv = tn.getValue();
+				if (tv != nil) en.getNode("t", 1).setValue(tv);
+			}
+			if (tn == nil or tn.getValue() == nil) {
+				en.getNode("path", 1).setValue(n.getPath());
+			}
+			var fn = n.getChild("fill", 0, 0);
+			if (fn != nil) {
+				var fv = fn.getValue();
+				if (fv != nil) en.getNode("fill", 1).setValue(fv);
+			}
+			var sn = n.getChild("stroke", 0, 0);
+			if (sn != nil) {
+				var sv = sn.getValue();
+				if (sv != nil) en.getNode("stroke", 1).setValue(sv);
+			}
+			var c0 = n.getChild("center", 0, 0);
+			if (c0 != nil) {
+				var xv = c0.getValue();
+				if (xv != nil) en.getNode("x", 1).setValue(xv);
+			}
+			var c1 = n.getChild("center", 1, 0);
+			if (c1 != nil) {
+				var yv = c1.getValue();
+				if (yv != nil) en.getNode("y", 1).setValue(yv);
+			}
+			cnt += 1;
+		}
+	}
+	foreach (var ch; n.getChildren()) walk(ch, depth + 1, v);
+};
+var roots = props.globals.getNode("/canvas/by-index", 1).getChildren();
+foreach (var c; roots) {
+	var nm = c.getChild("name", 0, 0);
+	if (nm != nil and nm.getValue() == "{canvas}") {
+		var g = c.getChild("group", 0, 0);
+		if (g != nil) walk(g, 0, 1);
+	}
+}
+out.getNode("count", 1).setValue(cnt);
+out.getNode("status", 1).setValue("done");
+"""
+
+# Screen geometry (live-verified): label lines at y = 109 + 118*row,
+# value lines at y = 160 + 118*row, title row below y = 90, columns
+# split at x = 400 / 650. See SKILL.md §6.8.
+_MCDU_ROW_PITCH = 118.0
+_MCDU_LABEL_Y0 = 109.0
+_MCDU_VALUE_Y0 = 160.0
+_MCDU_TITLE_MAX_Y = 90.0
+_MCDU_TEXT_WIDTH = 24
+_MCDU_LEFT_MAX_X = 400.0
+_MCDU_CENTER_MAX_X = 650.0
+
+# The aircraft's MCDU color palette names map to FCOM semantics:
+# blu=cyan (modifiable), amb=amber (mandatory), grn=green
+# (active/computed), yel=yellow (revision), wht=white (labels), mag.
+_MCDU_COLOR_LABELS = {
+    "wht": "white",
+    "grn": "green",
+    "blu": "cyan",
+    "amb": "amber",
+    "yel": "yellow",
+    "mag": "magenta",
+}
+
+_MCDU_COLOR_RE = re.compile(
+    r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*[\d.]+)?\s*\)"
+)
+
+
+def _mcdu_parse_color(value: Any) -> tuple[float, ...] | None:
+    """Parse 'rgb(r,g,b)' / '#rrggbb' to an rgb tuple; None otherwise."""
+    if not value or not isinstance(value, str):
+        return None
+    value = value.strip()
+    if value.startswith("#") and len(value) == 7:
+        try:
+            return tuple(int(value[i : i + 2], 16) for i in (1, 3, 5))
+        except ValueError:
+            return None
+    m = _MCDU_COLOR_RE.fullmatch(value)
+    if not m:
+        return None
+    return tuple(float(g) for g in m.groups())
+
+
+async def _mcdu_palette() -> dict[str, tuple[float, float, float]]:
+    """The live MCDU palette (/MCDUC/colors), as name -> rgb 0-255."""
+    try:
+        node = await FG.node("/MCDUC/colors", depth=2)
+    except ToolError:
+        return {}
+    palette: dict[str, tuple[float, float, float]] = {}
+    for color in node.get("children", []):
+        channels = {
+            c.get("name"): c.get("value") for c in color.get("children", [])
+        }
+        try:
+            palette[color.get("name")] = (
+                float(channels.get("r", 0)) * 255.0,
+                float(channels.get("g", 0)) * 255.0,
+                float(channels.get("b", 0)) * 255.0,
+            )
+        except (TypeError, ValueError):
+            continue
+    return palette
+
+
+def _mcdu_name_color(
+    fill: Any, stroke: Any, palette: dict[str, tuple[float, float, float]]
+) -> str | None:
+    """Nearest palette color name for an element's fill (or stroke)."""
+    for raw in (fill, stroke):
+        rgb = _mcdu_parse_color(raw)
+        if rgb is None:
+            continue
+        if not palette:
+            return None
+        name = min(
+            palette,
+            key=lambda n: sum(
+                (a - b) ** 2 for a, b in zip(rgb, palette[n])
+            ),
+        )
+        return _MCDU_COLOR_LABELS.get(name, name)
+    return None
+
+
+def _mcdu_slot(x: Any, y: Any) -> tuple[Any, ...] | None:
+    """Map a canvas position to (row 0-5, 'label'|'value', column)."""
+    if x is None or y is None:
+        return None
+    if y < _MCDU_TITLE_MAX_Y:
+        return ("title", None, None)
+    best: tuple[float, int, str] | None = None
+    for row in range(6):
+        for kind, y0 in (("label", _MCDU_LABEL_Y0), ("value", _MCDU_VALUE_Y0)):
+            dist = abs(float(y) - (y0 + _MCDU_ROW_PITCH * row))
+            if dist <= 40 and (best is None or dist < best[0]):
+                best = (dist, row, kind)
+    if best is None:
+        return None
+    column = (
+        "left"
+        if float(x) < _MCDU_LEFT_MAX_X
+        else "center"
+        if float(x) < _MCDU_CENTER_MAX_X
+        else "right"
+    )
+    return (best[1], best[2], column)
+
+
+def _mcdu_glyph_semantics(element_id: Any) -> dict[str, Any] | None:
+    """FCOM semantics for a known glyph element (SKILL.md §6.8 table)."""
+    if not element_id or not isinstance(element_id, str):
+        return None
+    m = re.fullmatch(r"Simple_L(\d)_Arrow", element_id)
+    if m:
+        return {
+            "char": "<",
+            "place": "prepend",
+            "action": "page",
+            "row": int(m.group(1)) - 1,
+            "col": "left",
+        }
+    m = re.fullmatch(r"Simple_R(\d)_Arrow", element_id)
+    if m:
+        return {
+            "char": ">",
+            "place": "append",
+            "action": "page",
+            "row": int(m.group(1)) - 1,
+            "col": "right",
+        }
+    m = re.fullmatch(r"arrow(\d)L", element_id)
+    if m:
+        return {
+            "char": "←",
+            "place": "prepend",
+            "action": "select",
+            "row": int(m.group(1)) - 1,
+            "col": "left",
+        }
+    m = re.fullmatch(r"arrow(\d)R", element_id)
+    if m:
+        return {
+            "char": "→",
+            "place": "append",
+            "action": "select",
+            "row": int(m.group(1)) - 1,
+            "col": "right",
+        }
+    if element_id in ("PERFTO_TOSHIFT", "WIND_INSERT_star", "IRSINIT_star"):
+        return {"char": "*", "place": "append", "rev_active": True}
+    return None
+
+
+def _mcdu_children_color(
+    element: dict[str, Any],
+    elements: list[dict[str, Any]],
+    palette: dict[str, tuple[float, float, float]],
+) -> str | None:
+    """Color from a glyph's children (stroke-drawn squares, stars)."""
+    path = element.get("path")
+    if not path:
+        return None
+    prefix = path + "/"
+    for other in elements:
+        other_path = other.get("path")
+        if other_path and other_path.startswith(prefix) and other.get("vis"):
+            color = _mcdu_name_color(
+                other.get("fill"), other.get("stroke"), palette
+            )
+            if color:
+                return color
+    return None
+
+
+def _mcdu_box_pieces(
+    glyphs: list[dict[str, Any]], elements: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Entry-box field groups: the uniform placeholder pattern.
+
+    A box piece is a visible no-text element whose descendants include
+    rect* elements (the stroke-drawn character squares, verified live
+    on PERF TO and INIT A). The rect elements themselves and ancestor
+    groups of other pieces are excluded -- only the deepest box group
+    per field counts, so a parent/sub-group cluster (INITA_FromTo with
+    its origin/destination sub-groups) yields its leaf clusters only.
+    """
+    candidates = []
+    for e in glyphs:
+        element_id = e.get("id") or ""
+        path = e.get("path")
+        if not path or element_id.startswith("rect"):
+            continue
+        prefix = path + "/"
+        if any(
+            (other.get("path") or "").startswith(prefix)
+            and (other.get("id") or "").startswith("rect")
+            and other.get("vis")
+            for other in elements
+        ):
+            candidates.append(e)
+    paths = [c["path"] for c in candidates]
+    return [
+        c
+        for c in candidates
+        if not any(
+            p != c["path"] and p.startswith(c["path"] + "/") for p in paths
+        )
+    ]
+
+
+def _mcdu_assemble(
+    elements: list[dict[str, Any]],
+    palette: dict[str, tuple[float, float, float]],
+) -> dict[str, Any]:
+    """Assemble the walked elements into the agreed JSON structure."""
+    visible = [e for e in elements if e.get("vis")]
+    texts = [e for e in visible if e.get("t") is not None]
+    glyphs = [e for e in visible if e.get("t") is None]
+
+    # -- header --------------------------------------------------------
+    title_parts: list[tuple[float, str]] = []
+    flight_number = None
+    page = None
+    page_total = None
+    arrows = {"left": False, "right": False, "up": False, "down": False}
+    temporary = False
+    scratchpad = ""
+
+    for e in texts:
+        element_id = e.get("id")
+        y = e.get("y")
+        if element_id == "Scratchpad":
+            scratchpad = e["t"]
+            continue
+        if y is None or y >= _MCDU_TITLE_MAX_Y:
+            continue
+        if element_id == "FPLN_Callsign":
+            flight_number = e["t"]
+        elif element_id == "Simple_PageNum":
+            m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", e["t"])
+            if m:
+                page, page_total = int(m.group(1)), int(m.group(2))
+        else:
+            title_parts.append((float(e.get("x") or 0), e["t"]))
+    title = " ".join(t for _, t in sorted(title_parts))
+
+    for e in visible:
+        element_id = e.get("id") or ""
+        if element_id == "ArrowLeft":
+            arrows["left"] = True
+        elif element_id == "ArrowRight":
+            arrows["right"] = True
+        elif element_id == "WIND_UPDOWN":
+            arrows["up"] = True
+            arrows["down"] = True
+        elif element_id.endswith("TMPY_group"):
+            temporary = True
+
+    # -- text slots ----------------------------------------------------
+    # slots[(row, kind, column)] = [(x, text, color)]
+    slots: dict[tuple[Any, str, str], list[tuple[float, str, Any]]] = {}
+    skip_ids = ("Scratchpad", "FPLN_Callsign", "Simple_PageNum")
+    for e in texts:
+        if e.get("id") in skip_ids:
+            continue
+        slot = _mcdu_slot(e.get("x"), e.get("y"))
+        if slot is None or slot[0] == "title":
+            continue
+        row, kind, column = slot
+        color = _mcdu_name_color(e.get("fill"), e.get("stroke"), palette)
+        slots.setdefault((row, kind, column), []).append(
+            (float(e.get("x") or 0), e["t"], color)
+        )
+
+    # -- glyph synthesis -----------------------------------------------
+    glyph_slots: dict[tuple[Any, str, str], list[dict[str, Any]]] = {}
+    for e in glyphs:
+        sem = _mcdu_glyph_semantics(e.get("id"))
+        if sem is None:
+            continue
+        if "row" in sem:
+            row, kind, column = sem["row"], "value", sem["col"]
+        else:
+            slot = _mcdu_slot(e.get("x"), e.get("y"))
+            if slot is None or slot[0] == "title":
+                continue
+            row, kind, column = slot
+        entry = dict(sem)
+        entry["_el"] = e
+        glyph_slots.setdefault((row, kind, column), []).append(entry)
+
+    # -- entry-box field groups (generic placeholder pattern) ----------
+    box_slots: dict[tuple[Any, str, str], list[tuple[float, dict]]] = {}
+    for box in _mcdu_box_pieces(glyphs, elements):
+        slot = _mcdu_slot(box.get("x"), box.get("y"))
+        if slot is None or slot[0] == "title":
+            continue
+        row, kind, column = slot
+        box_slots.setdefault((row, kind, column), []).append(
+            (float(box.get("x") or 0), box)
+        )
+
+    def _label(row: int, column: str) -> str:
+        parts = sorted(slots.get((row, "label", column), []), key=lambda p: p[0])
+        return "".join(p[1] for p in parts).rstrip()
+
+    def _value(row: int, column: str) -> tuple[str, Any, dict[str, Any]]:
+        text_parts = sorted(
+            slots.get((row, "value", column), []), key=lambda p: p[0]
+        )
+        boxes = sorted(
+            box_slots.get((row, "value", column), []), key=lambda b: b[0]
+        )
+        # Interleave text runs and box fields by canvas x (e.g. the
+        # INIT FROM/TO slash between its origin/destination boxes).
+        pieces = [(p[0], p[1]) for p in text_parts]
+        pieces += [(x, "[ ]") for x, _ in boxes]
+        pieces.sort(key=lambda p: p[0])
+        text = "".join(p[1] for p in pieces).rstrip()
+        color = text_parts[-1][2] if text_parts else None
+        tags: dict[str, Any] = {}
+        if boxes:
+            tags["entry_box"] = True
+            if not text_parts:
+                color = _mcdu_children_color(boxes[0][1], elements, palette)
+        for glyph in glyph_slots.get((row, "value", column), []):
+            if glyph["place"] == "prepend":
+                text = glyph["char"] + text.strip()
+            else:
+                text = text + glyph["char"]
+            if glyph.get("action"):
+                tags["action"] = glyph["action"]
+            if glyph.get("rev_active"):
+                tags["rev_active"] = True
+        return text, color, tags
+
+    lines = []
+    for row in range(6):
+        line: dict[str, Any] = {"index": row + 1}
+        for column in ("left", "right"):
+            value, color, tags = _value(row, column)
+            slot = {
+                "lsk": f"LSK{row + 1}{'L' if column == 'left' else 'R'}",
+                "label": _label(row, column),
+                "value": value,
+                "color": color,
+            }
+            slot.update(tags)
+            value = value.replace("@", "Δ")
+            slot["value"] = value
+            if column == "left" and value.endswith("Δ"):
+                slot["waypoint"] = {"ident": value[:-1], "overfly": True}
+            line[column] = slot
+        center_label = _label(row, "center")
+        center_value, center_color, center_tags = _value(row, "center")
+        if center_label or center_value:
+            center = {
+                "label": center_label,
+                "value": center_value.replace("@", "Δ"),
+                "color": center_color,
+            }
+            center.update(center_tags)
+            line["center"] = center
+        lines.append(line)
+
+    # TMPY revision prompts: the ← / * glyphs are unnamed groups gated
+    # by the TMPY group (live-verified 2026-12-16, SKILL.md §6.8).
+    if temporary:
+        left6, right6 = lines[5]["left"], lines[5]["right"]
+        if left6["value"] and not left6["value"][0] in "<←":
+            left6["value"] = "←" + left6["value"]
+        if right6["value"] and not right6["value"].endswith(("*", ">")):
+            right6["value"] = right6["value"] + "*"
+        if "ERASE" in left6["value"]:
+            left6["action"] = "erase"
+        if "INSERT" in right6["value"]:
+            right6["action"] = "insert"
+
+    # -- 14 x 24 text block ---------------------------------------------
+    def _place(line_chars: list[str], start: int, text: str) -> None:
+        for i, ch in enumerate(text):
+            if 0 <= start + i < _MCDU_TEXT_WIDTH:
+                line_chars[start + i] = ch
+
+    def _blank() -> list[str]:
+        return [" "] * _MCDU_TEXT_WIDTH
+
+    def _start(column: str, text: str) -> int:
+        # Mirror the canvas alignment semantics: left-anchored at 0,
+        # center-anchored centered, right-anchored right-justified to
+        # the line end (the elements carry alignment=right-baseline).
+        if column == "left":
+            return 0
+        if column == "right":
+            return _MCDU_TEXT_WIDTH - len(text)
+        return (_MCDU_TEXT_WIDTH - len(text)) // 2
+
+    text_lines: list[list[str]] = []
+    row0 = _blank()
+    # Center the title in the space left of the flight number and the
+    # arrow tabs so long titles and long flight numbers coexist (the
+    # real MCDU header fits both; found live on the F-PLN TMPY page).
+    reserved = 0
+    if flight_number:
+        reserved = len(flight_number) + 1
+    if arrows["left"] or arrows["right"]:
+        reserved += 4
+    avail = max(1, _MCDU_TEXT_WIDTH - reserved)
+    if title:
+        _place(row0, min(avail - len(title), max(0, (avail - len(title)) // 2)), title)
+    if flight_number:
+        _place(row0, max(0, 21 - len(flight_number)), flight_number)
+    if arrows["left"] and arrows["right"]:
+        _place(row0, 21, "<->")
+    elif arrows["left"]:
+        _place(row0, 21, "<")
+    elif arrows["right"]:
+        _place(row0, 23, ">")
+    text_lines.append(row0)
+    for row in range(6):
+        label_line = _blank()
+        value_line = _blank()
+        for column in ("left", "center", "right"):
+            slot = lines[row].get(column)
+            if slot is None:
+                continue
+            _place(label_line, _start(column, slot["label"]), slot["label"])
+            _place(value_line, _start(column, slot["value"]), slot["value"])
+        text_lines.append(label_line)
+        text_lines.append(value_line)
+    pad_line = _blank()
+    _place(pad_line, 0, scratchpad.replace("@", "Δ"))
+    text_lines.append(pad_line)
+
+    result = {
+        "title": title,
+        "flight_number": flight_number,
+        "page": page,
+        "page_total": page_total,
+        "arrows": arrows,
+        "lines": lines,
+        "scratchpad": scratchpad.replace("@", "Δ"),
+        "text": "\n".join("".join(l) for l in text_lines),
+    }
+    if temporary:
+        result["temporary"] = True
+    return result
+
+
+@mcp.tool
+async def get_mcdu_text(side: Literal["left", "right"] = "right") -> dict[str, Any]:
+    """Read the MCDU screen as structured text (PM action).
+
+    Args:
+        side: "left" (Captain, MCDU1) or "right" (FO, MCDU2).
+
+    Returns the current MCDU page in two forms: a structured mapping of
+    the six LSK rows (label/value/color per slot, with FCOM glyph
+    semantics -- action prompts, overfly waypoints, revision stars,
+    entry boxes), and a 14-line by 24-character fixed-width text
+    rendering. The header carries the title, flight number, page
+    number (when rendered), and arrow state. Colors follow the
+    aircraft's own MCDU palette: cyan = modifiable, amber = mandatory,
+    green = active/computed, yellow = pending revision, white = labels
+    and prompts. Placeholder brackets and prompt arrows are vector
+    glyphs and are synthesized from their element states. Works while
+    the sim is paused.
+    """
+    if side not in MCDU_SIDE_CANVAS:
+        raise ToolError('side must be "left" or "right"')
+    return await _mcdu_read(side)
+
+
+async def _mcdu_read(side: str) -> dict[str, Any]:
+    """Walk one MCDU canvas and assemble the screen (shared read core)."""
+    canvas = MCDU_SIDE_CANVAS[side]
+    script = MCDU_WALK_SCRIPT.replace("{side}", side).replace(
+        "{canvas}", canvas
+    )
+    await FG.nasal(script)
+
+    mirror = f"/pm/mcdu/readback/{side}"
+    try:
+        node = await FG.node(mirror, depth=3)
+    except ToolError:
+        raise ToolError(
+            f"the MCDU readback mirror is missing at {mirror} -- the "
+            "walk did not run. Is the A320-family aircraft loaded "
+            "with its MCDU canvases up?"
+        ) from None
+
+    children = node.get("children", [])
+    status = next(
+        (c.get("value") for c in children if c.get("name") == "status"), None
+    )
+    if status != "done":
+        raise ToolError(
+            "the MCDU walk did not complete (mirror status "
+            f"{status!r}). The canvas may not exist for this side."
+        )
+    elements = [
+        {f.get("name"): f.get("value") for f in c.get("children", [])}
+        for c in children
+        if c.get("children")
+    ]
+    if not elements:
+        raise ToolError(
+            "no MCDU elements found -- is the A320-family aircraft "
+            "loaded with its MCDU canvases up?"
+        )
+    palette = await _mcdu_palette()
+    return _mcdu_assemble(elements, palette)
+
+
+# --- press_mcdu_keys: key catalog, expansion, routing -----------------
+#
+# The aircraft splits key handling across FOUR Nasal entry points in the
+# <mcdu> module (verified in Nasal/MCDU/MCDU.nas, 2026-12-17):
+#   mcdu.button(btn, i)       scratchpad chars: "A".."Z", "0".."9",
+#                             "DOT", "SLASH", "SP", "PLUSMINUS", "OVFY",
+#                             "CLR" (backspace/dismiss), "LONGCLR" (empty).
+#                             ANY OTHER STRING SENT HERE IS TYPED
+#                             LITERALLY -- the tool must route exactly.
+#   mcdu.lskbutton("1".."6", i) / mcdu.rskbutton("1".."6", i)
+#   mcdu.arrowbutton("left"/"right"/"up"/"down", i)
+#   mcdu.pagebutton(<name>, i)  lowercase names below.
+# mcdu.button and mcdu.pagebutton are silent no-ops while the page is
+# "MCDU" (the menu); LSKs still work there (LSK1L selects FMGC).
+# Unit index i is 0-based: 0 = left/MCDU1, 1 = right/MCDU2.
+
+_MCDU_SIDE_UNIT = {"left": 0, "right": 1}
+
+_MCDU_PAGE_KEYS = {
+    "DIR": "dirto",
+    "PROG": "prog",
+    "PERF": "perf",
+    "INIT": "init",
+    "DATA": "data",
+    "F-PLN": "f-pln",
+    "RAD_NAV": "radnav",
+    "FUEL_PRED": "fuel-pred",
+    "ATC_COMM": "atc",
+    "MCDU_MENU": "mcdu",
+    "AIRPORT": "airport",
+    # SEC_FPLN deliberately absent: the aircraft implements no handler
+    # for it (verified in source) -- excluded like EXPED for the FCU.
+}
+
+_MCDU_ARROW_KEYS = {
+    "PREV_PAGE": "left",
+    "NEXT_PAGE": "right",
+    "UP": "up",
+    "DOWN": "down",
+}
+
+# Scratchpad key names that differ from the tool's canonical spelling.
+_MCDU_BUTTON_KEYS = {
+    ".": "DOT",
+    "/": "SLASH",
+    "PLUS_MINUS": "PLUSMINUS",
+    "CLR_ALL": "LONGCLR",
+}
+
+_MCDU_LSK_RE = re.compile(r"LSK([1-6])([LR])")
+
+_MCDU_KEYS = set()
+for _n in range(1, 7):
+    _MCDU_KEYS.add(f"LSK{_n}L")
+    _MCDU_KEYS.add(f"LSK{_n}R")
+_MCDU_KEYS.update(_MCDU_PAGE_KEYS)
+_MCDU_KEYS.update(_MCDU_ARROW_KEYS)
+_MCDU_KEYS.update("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_MCDU_KEYS.update([".", "/", "PLUS_MINUS", "SP", "OVFY", "CLR", "CLR_ALL"])
+
+# Items matching these patterns but not in the catalog are key-name
+# typos, not scratchpad text: error instead of typing them literally.
+_MCDU_NEAR_MISS = [
+    re.compile(r"LSK\d[A-Z]"),
+    re.compile(r"^(PREV|NEXT)_"),
+    re.compile(r"^CLR"),
+    re.compile(r"_(PAGE|MINUS)$"),
+]
+
+_MCDU_SCRATCHPAD_MAX = 22  # addChar silently drops beyond this (source)
+_MCDU_MAX_ITEMS = 64
+_MCDU_MAX_PRESSES = 200
+
+
+def _mcdu_char_key(ch: str, item_idx: int, pos: int) -> str:
+    """One scratchpad character -> canonical key name."""
+    if ch.isascii() and ch.isalpha():
+        return ch.upper()
+    if ch.isdigit() and ch.isascii():
+        return ch
+    if ch == ".":
+        return "."
+    if ch == "/":
+        return "/"
+    if ch == " ":
+        return "SP"
+    if ch in ("-", "+"):
+        return "PLUS_MINUS"
+    raise ToolError(
+        f"keys[{item_idx}] contains {ch!r} at position {pos}, which the "
+        "MCDU keyboard has no key for (letters, digits, '.', '/', "
+        "space, and '-' or '+' only)"
+    )
+
+
+def _mcdu_expand_keys(keys: list[str]) -> list[str]:
+    """Expand the keys list to canonical key names, validating strictly.
+
+    Canonical names press their key; anything else is typed
+    character-by-character. All validation happens before any press.
+    """
+    expanded: list[str] = []
+    for item_idx, item in enumerate(keys):
+        if not isinstance(item, str) or item == "":
+            raise ToolError(
+                f"keys[{item_idx}] is empty; provide a key name or text"
+            )
+        if item in _MCDU_KEYS:
+            expanded.append(item)
+            continue
+        for pattern in _MCDU_NEAR_MISS:
+            if pattern.search(item):
+                raise ToolError(
+                    f"keys[{item_idx}] {item!r} looks like a key name "
+                    "but is not in the catalog; fix the name, or split "
+                    'it (e.g. ["PE", "RF"]) to type it as scratchpad text'
+                )
+        if len(item) > _MCDU_SCRATCHPAD_MAX:
+            raise ToolError(
+                f"keys[{item_idx}] is {len(item)} characters; the MCDU "
+                f"scratchpad holds at most {_MCDU_SCRATCHPAD_MAX}"
+            )
+        for pos, ch in enumerate(item):
+            expanded.append(_mcdu_char_key(ch, item_idx, pos))
+    if len(expanded) > _MCDU_MAX_PRESSES:
+        raise ToolError(
+            f"the sequence expands to {len(expanded)} keypresses; the "
+            f"maximum is {_MCDU_MAX_PRESSES}. Split into transactions."
+        )
+    return expanded
+
+
+def _mcdu_key_call(key: str, unit: int) -> str:
+    """Canonical key name -> the Nasal call that presses it."""
+    m = _MCDU_LSK_RE.fullmatch(key)
+    if m:
+        handler = "lskbutton" if m.group(2) == "L" else "rskbutton"
+        return f'mcdu.{handler}("{m.group(1)}", {unit});'
+    if key in _MCDU_ARROW_KEYS:
+        return f'mcdu.arrowbutton("{_MCDU_ARROW_KEYS[key]}", {unit});'
+    if key in _MCDU_PAGE_KEYS:
+        return f'mcdu.pagebutton("{_MCDU_PAGE_KEYS[key]}", {unit});'
+    sim_name = _MCDU_BUTTON_KEYS.get(key, key)
+    return f'mcdu.button("{sim_name}", {unit});'
+
+
+@mcp.tool
+async def press_mcdu_keys(
+    keys: list[str],
+    side: Literal["left", "right"] = "right",
+    inter_key_ms: int = 100,
+    settle_ms: int = 500,
+) -> dict[str, Any]:
+    """Press keys on the MCDU and return the settled screen (PM action).
+
+    Args:
+        keys: Ordered sequence of keys. Canonical key names press their
+            key; any other string is typed character-by-character into
+            the scratchpad. Keys: LSK1L..LSK6R; page keys DIR, PROG,
+            PERF, INIT, DATA, F-PLN, RAD_NAV, FUEL_PRED, ATC_COMM,
+            MCDU_MENU, AIRPORT; slew keys PREV_PAGE, NEXT_PAGE, UP,
+            DOWN; characters A-Z and 0-9, '.', '/', PLUS_MINUS, SP,
+            OVFY, CLR (backspace / dismiss message), CLR_ALL (empty
+            the scratchpad). Case-insensitive for text. One logical
+            transaction per call: type, transfer with the LSK, verify
+            the returned screen.
+        side: "left" (Captain, MCDU1) or "right" (FO, MCDU2). The FO's
+            MCDU is the PM's own unit.
+        inter_key_ms: Delay between keypresses (0-2000, default 100).
+        settle_ms: Delay after the last press before reading the
+            display (0-2000, default 500).
+
+    Returns the updated screen in the get_mcdu_text format plus a
+    "pressed" echo of the expanded key sequence. Works while the sim
+    is paused (the MCDU renders synchronously per keystroke). Notes:
+    page keys and typing are inactive on the MCDU MENU page -- press
+    LSK1L first to select FMGC (the tool refuses a sequence that
+    would no-op there); the menu-to-system activation takes about
+    two seconds of sim time and pends while paused (the pad shows
+    WAIT FOR SYSTEM RESPONSE); OVFY only works on an empty
+    scratchpad; the scratchpad holds at most 22 characters.
+    """
+    if side not in _MCDU_SIDE_UNIT:
+        raise ToolError('side must be "left" or "right"')
+    if not keys:
+        raise ToolError("provide at least one key")
+    if len(keys) > _MCDU_MAX_ITEMS:
+        raise ToolError(
+            f"keys has {len(keys)} items; the maximum is "
+            f"{_MCDU_MAX_ITEMS}"
+        )
+    inter_key_ms = max(0, min(2000, int(inter_key_ms)))
+    settle_ms = max(0, min(2000, int(settle_ms)))
+
+    expanded = _mcdu_expand_keys(keys)
+    unit = _MCDU_SIDE_UNIT[side]
+
+    # MENU-page guard: only LSKs act there; refuse a sequence that
+    # would silently no-op (verified in source 2026-12-17).
+    page = await FG.value(f"/MCDU[{unit}]/page")
+    if page == "MCDU" and not expanded[0].startswith("LSK"):
+        raise ToolError(
+            "the MCDU is on the MENU page, where page keys, slew keys, "
+            "and typing are inactive. Press LSK1L first to select FMGC "
+            "(or another system), then navigate."
+        )
+
+    pressed: list[str] = []
+    for idx, key in enumerate(expanded):
+        if idx > 0 and inter_key_ms > 0:
+            await asyncio.sleep(inter_key_ms / 1000.0)
+        try:
+            await FG.nasal(_mcdu_key_call(key, unit))
+        except ToolError as exc:
+            raise ToolError(
+                f"press {idx + 1} of {len(expanded)} ({key}) failed: {exc}"
+            ) from exc
+        pressed.append(key)
+
+    if settle_ms > 0:
+        await asyncio.sleep(settle_ms / 1000.0)
+
+    result = await _mcdu_read(side)
+    result["pressed"] = pressed
+    return result
+
+
 
 
 # Route-manager telemetry (verified live 2026-12-15: wp[0] is the active
