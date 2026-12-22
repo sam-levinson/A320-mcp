@@ -1159,6 +1159,113 @@ async def test_route_telemetry_tolerates_missing_route(mock):
 
 
 # ---------------------------------------------------------------------------
+# set_clock
+# ---------------------------------------------------------------------------
+
+
+async def test_set_clock_chrono_start_stop_reset(mock):
+    r = await fg_pm.set_clock(chrono="start")
+    assert mock.get_prop("/instrumentation/efis[1]/inputs/CHRONO") == 1
+    assert r["chrono"]["elapsed_sec"] == 0
+    assert r["utc"] == "21:10:50"
+
+    r = await fg_pm.set_clock(chrono="stop")
+    assert mock.get_prop("/instrumentation/efis[1]/inputs/CHRONO") == 2
+
+    r = await fg_pm.set_clock(chrono="reset")
+    assert mock.get_prop("/instrumentation/efis[1]/inputs/CHRONO") == 0
+
+
+async def test_set_clock_elapsed_time(mock):
+    r = await fg_pm.set_clock(elapsed_time="run")
+    assert mock.get_prop("/instrumentation/clock/et/et-selector") == 0
+
+    r = await fg_pm.set_clock(elapsed_time="stop")
+    assert mock.get_prop("/instrumentation/clock/et/et-selector") == 1
+
+    r = await fg_pm.set_clock(elapsed_time="reset")
+    assert mock.get_prop("/instrumentation/clock/et/et-selector") == 2
+
+
+async def test_set_clock_both(mock):
+    r = await fg_pm.set_clock(chrono="start", elapsed_time="run")
+    assert mock.get_prop("/instrumentation/efis[1]/inputs/CHRONO") == 1
+    assert mock.get_prop("/instrumentation/clock/et/et-selector") == 0
+    assert "chrono" in r and "elapsed_time" in r and "utc" in r
+
+
+async def test_set_clock_errors(mock):
+    await expect_tool_error(fg_pm.set_clock(), "provide chrono=, elapsed_time=")
+    await expect_tool_error(fg_pm.set_clock(chrono="toggle"), 'must be "start"')
+    await expect_tool_error(fg_pm.set_clock(elapsed_time="pause"), 'must be "run"')
+
+
+async def test_get_state_includes_nd_chrono(mock):
+    s = await fg_pm.get_state()
+    assert s["sim"]["nd_chrono_sec"] == 0
+
+
+# ---------------------------------------------------------------------------
+# get_airport_info
+# ---------------------------------------------------------------------------
+
+
+async def test_get_airport_info_krdu(mock):
+    r = await fg_pm.get_airport_info("KRDU")
+    a = r["airport"]
+    assert a["id"] == "KRDU"
+    assert a["name"] == "Raleigh Durham Intl"
+    assert a["elevation_ft"] == 435  # 132.588 m * 3.28084 ≈ 435 ft
+    assert len(a["runways"]) == 4
+    rw05l = next(rw for rw in a["runways"] if rw["id"] == "05L")
+    assert rw05l["length_ft"] == 9997  # 3047 m * 3.28084
+    assert rw05l["heading_deg"] == 45.144561
+    assert rw05l["surface"] == "concrete"
+    # Comm organized by role
+    comm = a["comm"]
+    assert sorted(comm["TWR"]) == [119.3, 127.45]
+    assert sorted(comm["GND"]) == [121.7, 121.9]
+    assert comm["ATIS"] == [123.8]
+    assert 128.3 in comm["APP"]
+    # ILS approaches with runway matching
+    ils = r["ils"]
+    assert len(ils) == 2
+    igkk = next(i for i in ils if i["id"] == "IGKK")
+    assert igkk["name"] == "KRDU 05L ILS-cat-I"
+    assert igkk["frequency_mhz"] == 109.1
+    assert igkk["course_deg"] == 45.03
+    assert igkk["runway"] == "05L"  # matched by name
+    ilei = next(i for i in ils if i["id"] == "ILEI")
+    assert ilei["runway"] == "23L"  # matched by name
+
+
+async def test_get_airport_info_no_ils(mock):
+    r = await fg_pm.get_airport_info("KRDU", include_ils=False)
+    assert "ils" not in r
+    assert r["airport"]["id"] == "KRDU"
+
+
+async def test_get_airport_info_case_insensitive(mock):
+    r = await fg_pm.get_airport_info("krdu")
+    assert r["airport"]["id"] == "KRDU"
+
+
+async def test_get_airport_info_errors(mock):
+    await expect_tool_error(
+        fg_pm.get_airport_info("ZZZZ"),
+        "not found",
+    )
+    await expect_tool_error(
+        fg_pm.get_airport_info("K"),
+        "3-4 character ICAO",
+    )
+    await expect_tool_error(
+        fg_pm.get_airport_info("KRDU!"),
+        "3-4 character ICAO",
+    )
+
+
+# ---------------------------------------------------------------------------
 # get_mcdu_text
 # ---------------------------------------------------------------------------
 
@@ -1722,6 +1829,15 @@ TESTS = [
     test_wait_for_state_bool_conditions,
     test_wait_for_state_paused_flag,
     test_wait_for_state_errors,
+    test_get_airport_info_krdu,
+    test_get_airport_info_no_ils,
+    test_get_airport_info_case_insensitive,
+    test_get_airport_info_errors,
+    test_set_clock_chrono_start_stop_reset,
+    test_set_clock_elapsed_time,
+    test_set_clock_both,
+    test_set_clock_errors,
+    test_get_state_includes_nd_chrono,
     test_route_telemetry_tolerates_missing_route,
     test_get_mcdu_text_init_page,
     test_get_mcdu_text_menu_page_right_side,
